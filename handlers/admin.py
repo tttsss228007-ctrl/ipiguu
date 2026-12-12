@@ -4,6 +4,7 @@ import csv
 import html
 import io
 import logging
+import re
 from collections import Counter
 from datetime import datetime
 
@@ -176,21 +177,140 @@ async def cmd_export(message: Message) -> None:
     )
 
 
+URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+# Слова-украшения, которые не меняют песню: «(Official Video)», «lyrics», «клип»…
+NOISE_RE = re.compile(
+    r"\b(?:official\s+(?:video|audio|music\s+video)|lyric\s+video|lyrics|"
+    r"клип|премьера|видео|video|audio|mv|hd|hq|4k|remaster(?:ed)?|"
+    r"официальн\w*|лирик\w*|текст\s+песни)\b",
+    re.IGNORECASE,
+)
+# Просто «вот трек» без названия — не повод склеивать разные заявки.
+GENERIC_TEXTS = {
+    "вот", "трек", "песня", "ссылка", "слушай", "это", "держи", "музыка",
+    "music", "song", "track", "audio", "video",
+    "вот трек", "это трек", "эта песня", "вот песня", "слушай трек",
+    "вот ссылка", "ссылка на трек",
+}
+# Один трек на разных площадках/с параметрами — приводим к одному ключу.
+URL_PATTERNS = (
+    (
+        re.compile(
+            r"(?:youtube\.com/(?:watch\?[^#]*?v=|shorts/|embed/|live/)|"
+            r"youtu\.be/)([A-Za-z0-9_-]{6,})",
+            re.IGNORECASE,
+        ),
+        "yt",
+    ),
+    (re.compile(r"open\.spotify\.com/(?:intl-[\w-]+/)?track/([A-Za-z0-9]+)", re.IGNORECASE), "sp"),
+    (re.compile(r"music\.yandex\.[a-z.]+/album/(\d+)/track/(\d+)", re.IGNORECASE), "ya"),
+    (re.compile(r"music\.yandex\.[a-z.]+/track/(\d+)", re.IGNORECASE), "ya"),
+    (re.compile(r"soundcloud\.com/([^/?#]+/[^/?#]+)", re.IGNORECASE), "sc"),
+    (re.compile(r"music\.apple\.com/[^/]+/song/[^/]+/(\d+)", re.IGNORECASE), "am"),
+)
+
+
+def _norm_title(text: str) -> str:
+    """Название песни в сравнимом виде: без ссылок, регистра и мусора."""
+    value = text.lower().replace("ё", "е").replace("_", " ")
+    value = URL_RE.sub(" ", value)
+    value = re.sub(
+        r"[\(\[]([^)\]]*)[\)\]]",
+        lambda m: " " + NOISE_RE.sub(" ", m.group(1)) + " ",
+        value,
+    )
+    value = NOISE_RE.sub(" ", value)
+    value = re.sub(r"[^\w\s]+", " ", value)
+    value = re.sub(r"\s+", " ", value).strip()
+    return value
+
+
+def _url_key(url: str) -> str:
+    value = url.strip()
+    for pattern, kind in URL_PATTERNS:
+        match = pattern.search(value)
+        if match:
+            ids = ":".join(group.lower() for group in match.groups())
+            return f"u:{kind}:{ids}"
+    base = re.sub(r"[?#].*$", "", value).rstrip("/").lower()
+    return "u:" + base
+
+
 def _song_text(row) -> str:
-    """Что человек прислал: текст заявки или название трека."""
+    """Что человек прислал: текст заявки или ссылку."""
     return (row["title"] or "").strip() or (row["url"] or "").strip()
 
 
-def _song_key(row) -> str:
-    """Ключ склейки: ссылка важнее текста, регистр и пробелы не важны."""
+def _song_aliases(row) -> list[str]:
+    """Все варианты, по которым заявку можно узнать: название и ссылка."""
+    aliases: list[str] = []
+    normalized = _norm_title(row["title"] or "")
+    if len(normalized) >= 3 and normalized not in GENERIC_TEXTS:
+        aliases.append("t:" + normalized)
     if row["url"]:
-        return "url:" + row["url"].strip().lower()
-    text = _song_text(row).lower()
-    return "text:" + " ".join(text.split())
+        aliases.append(_url_key(row["url"]))
+    if not aliases and row["file_id"]:
+        aliases.append("f:" + str(row["file_id"]))
+    return aliases
 
 
-def _popularity(rows: list) -> Counter:
-    return Counter(_song_key(row) for row in rows)
+def _song_groups(rows: list) -> list[list]:
+    """Группы одинаковых заявок: склейка и по названию, и по ссылке."""
+    parent = list(range(len(rows)))
+
+    def find(index: int) -> int:
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    def union(left: int, right: int) -> None:
+        left_root, right_root = find(left), find(right)
+        if left_root != right_root:
+            parent[right_root] = left_root
+
+    seen: dict[str, int] = {}
+    for index, row in enumerate(rows):
+        for alias in _song_aliases(row):
+            if alias in seen:
+                union(index, seen[alias])
+            else:
+                seen[alias] = index
+
+    groups: dict[int, list] = {}
+    for index, row in enumerate(rows):
+        groups.setdefault(find(index), []).append(row)
+    return list(groups.values())
+
+
+def _display_label(members: list) -> str:
+    """Красивое название группы: текст важнее ссылки."""
+    titles: list[str] = []
+    links: list[str] = []
+    for row in members:
+        raw = (row["title"] or "").strip()
+        without_url = re.sub(r"\s+", " ", URL_RE.sub(" ", raw)).strip()
+        if len(without_url) >= 3 and without_url.lower() not in GENERIC_TEXTS:
+            titles.append(without_url)
+        elif row["url"]:
+            links.append(row["url"].strip())
+    if titles:
+        return Counter(titles).most_common(1)[0][0]
+    if links:
+        return Counter(links).most_common(1)[0][0]
+    for row in members:
+        text = _song_text(row)
+        if text:
+            return text
+    return "аудиофайл"
+
+
+def _group_sizes(rows: list) -> dict[int, int]:
+    sizes: dict[int, int] = {}
+    for members in _song_groups(rows):
+        for row in members:
+            sizes[row["id"]] = len(members)
+    return sizes
 
 
 @router.message(Command("top"))
@@ -202,28 +322,22 @@ async def cmd_top(message: Message, command: CommandObject) -> None:
         await message.answer("Заявок пока нет.")
         return
 
-    counts = _popularity(rows)
-    labels: dict[str, str] = {}
-    for row in rows:
-        key = _song_key(row)
-        if key not in labels:
-            labels[key] = _song_text(row) or "аудиофайл"
-
-    ordered = sorted(counts.items(), key=lambda item: (-item[1], labels[item[0]].lower()))
+    groups = _song_groups(rows)
+    groups.sort(key=lambda members: (-len(members), _display_label(members).lower()))
     lines = [f"<b>Топ заявок</b> · всего {len(rows)}", ""]
-    for place, (key, count) in enumerate(ordered[:limit], start=1):
-        title = html.escape(labels[key][:100])
-        lines.append(f"{place}. <b>{count}×</b> — {title}")
+    for place, members in enumerate(groups[:limit], start=1):
+        title = html.escape(_display_label(members)[:100])
+        lines.append(f"{place}. <b>{len(members)}×</b> — {title}")
 
     await message.answer("\n".join(lines))
 
 
 def _build_csv(rows: list) -> bytes:
     """CSV: только ссылка, текст и время. Сначала самые частые заявки."""
-    counts = _popularity(rows)
+    sizes = _group_sizes(rows)
     ordered = sorted(
         rows,
-        key=lambda row: (-counts[_song_key(row)], row["created_at"], row["id"]),
+        key=lambda row: (-sizes[row["id"]], row["created_at"], row["id"]),
     )
 
     buffer = io.StringIO()
