@@ -4,6 +4,7 @@ import csv
 import html
 import io
 import logging
+from collections import Counter
 from datetime import datetime
 
 from aiogram import F, Router
@@ -82,7 +83,8 @@ async def cmd_admin_help(message: Message) -> None:
     await message.answer(
         "<b>Админ-команды</b>\n"
         "/list [стр.] — все заявки\n"
-        "/export — выгрузить CSV\n"
+        "/top [N] — самые частые заявки\n"
+        "/export — CSV: ссылка, текст, время\n"
         "/stats — статистика\n"
         "/played N — отметить заявку сыгранной\n"
         "/del N — удалить заявку\n\n"
@@ -170,46 +172,65 @@ async def cmd_export(message: Message) -> None:
     filename = f"songs_{datetime.now():%Y%m%d_%H%M}.csv"
     await message.answer_document(
         BufferedInputFile(data, filename=filename),
-        caption=f"Выгрузка заявок: {len(rows)} шт.",
+        caption=f"CSV: {len(rows)} заявок.",
     )
+
+
+def _song_text(row) -> str:
+    """Что человек прислал: текст заявки или название трека."""
+    return (row["title"] or "").strip() or (row["url"] or "").strip()
+
+
+def _song_key(row) -> str:
+    """Ключ склейки: ссылка важнее текста, регистр и пробелы не важны."""
+    if row["url"]:
+        return "url:" + row["url"].strip().lower()
+    text = _song_text(row).lower()
+    return "text:" + " ".join(text.split())
+
+
+def _popularity(rows: list) -> Counter:
+    return Counter(_song_key(row) for row in rows)
+
+
+@router.message(Command("top"))
+async def cmd_top(message: Message, command: CommandObject) -> None:
+    limit = _parse_id(command.args) or 10
+    limit = max(1, min(limit, 50))
+    rows = await db.all_songs()
+    if not rows:
+        await message.answer("Заявок пока нет.")
+        return
+
+    counts = _popularity(rows)
+    labels: dict[str, str] = {}
+    for row in rows:
+        key = _song_key(row)
+        if key not in labels:
+            labels[key] = _song_text(row) or "аудиофайл"
+
+    ordered = sorted(counts.items(), key=lambda item: (-item[1], labels[item[0]].lower()))
+    lines = [f"<b>Топ заявок</b> · всего {len(rows)}", ""]
+    for place, (key, count) in enumerate(ordered[:limit], start=1):
+        title = html.escape(labels[key][:100])
+        lines.append(f"{place}. <b>{count}×</b> — {title}")
+
+    await message.answer("\n".join(lines))
 
 
 def _build_csv(rows: list) -> bytes:
+    """CSV: только ссылка, текст и время. Сначала самые частые заявки."""
+    counts = _popularity(rows)
+    ordered = sorted(
+        rows,
+        key=lambda row: (-counts[_song_key(row)], row["created_at"], row["id"]),
+    )
+
     buffer = io.StringIO()
     buffer.write("\ufeff")  # BOM, чтобы Excel корректно открыл UTF-8
     writer = csv.writer(buffer, delimiter=";")
-    writer.writerow(
-        [
-            "№",
-            "Дата",
-            "Статус",
-            "Тип",
-            "Название",
-            "Ссылка",
-            "Имя",
-            "Username",
-            "User ID",
-            "Chat ID",
-            "Message ID",
-            "File ID",
-        ]
-    )
-    for row in rows:
-        writer.writerow(
-            [
-                row["id"],
-                row["created_at"],
-                "сыграно" if row["status"] == "played" else "новая",
-                row["kind"],
-                row["title"] or "",
-                row["url"] or "",
-                row["full_name"] or "",
-                row["username"] or "",
-                row["user_id"],
-                row["chat_id"],
-                row["message_id"],
-                row["file_id"] or "",
-            ]
-        )
+    writer.writerow(["Ссылка", "Текст", "Время"])
+    for row in ordered:
+        writer.writerow([row["url"] or "", _song_text(row), row["created_at"]])
 
     return buffer.getvalue().encode("utf-8")

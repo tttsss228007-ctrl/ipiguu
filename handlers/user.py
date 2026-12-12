@@ -13,7 +13,6 @@ from aiogram.types import LinkPreviewOptions, Message
 import db
 from config import (
     ADMIN_IDS,
-    EVENT_NAME,
     MAX_SONGS_PER_USER,
     RATE_LIMIT_SECONDS,
 )
@@ -166,20 +165,13 @@ async def cmd_start(message: Message) -> None:
     lines = [
         f"Привет, {name}!",
         "",
-        f"Это бот дискотеки «{html.escape(EVENT_NAME)}».",
-        "Пришли трек, который хочешь услышать:",
-        "• название текстом;",
-        "• ссылку (YouTube, Spotify, Яндекс Музыка и т.п.);",
-        "• аудиофайл.",
+        "Пришли трек: название текстом, ссылку или аудиофайл.",
         "",
-        "Твою заявку видит только организатор. Чужие заявки недоступны.",
+        "Свои заявки — /my · помощь — /help",
     ]
-    if MAX_SONGS_PER_USER > 0:
-        lines.append(f"Лимит: {MAX_SONGS_PER_USER} треков с человека.")
-    lines += ["", "Свои заявки — /my · помощь — /help"]
 
     if message.from_user and message.from_user.id in ADMIN_IDS:
-        lines += ["", "👑 Ты админ. Команды: /list /export /stats /played /del"]
+        lines += ["", "👑 Ты админ. Команды: /list /top /export /stats /played /del"]
 
     await message.answer("\n".join(lines))
 
