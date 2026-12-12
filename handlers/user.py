@@ -25,6 +25,7 @@ from config import (
     RATE_LIMIT_SECONDS,
     RESOLVE_LINKS,
 )
+from dedupe import find_duplicate, row_text, song_aliases
 from handlers.admin import ADMIN_HELP_TEXT
 from links import (
     clean_file_name,
@@ -237,13 +238,26 @@ async def _create_song(
     url: str | None = None,
     file_id: str | None = None,
     class_name: str | None = None,
-) -> tuple[int, str | None, str]:
-    """Сохраняет одну заявку. Возвращает (номер, найденное название, время)."""
+) -> tuple[int | None, str | None, str, object | None]:
+    """Сохраняет одну заявку или находит её дубль.
+
+    Возвращает (номер, найденное название, время, дубль).
+    Если номер None — заявка уже была, в дубле лежит старая строка.
+    """
     user = message.from_user
     assert user is not None
 
     created_at = db.now_str()
     resolved_title, resolved_via, link_key = await _resolve_link(url)
+
+    aliases = song_aliases(
+        title=title, resolved_title=resolved_title, url=url, file_id=file_id
+    )
+    existing = await db.get_user_songs(user.id, limit=1000)
+    duplicate = find_duplicate(existing, aliases)
+    if duplicate is not None:
+        return None, resolved_title, created_at, duplicate
+
     song_id = await db.add_song(
         user_id=user.id,
         username=user.username,
@@ -260,7 +274,7 @@ async def _create_song(
         link_key=link_key,
         class_name=class_name,
     )
-    return song_id, resolved_title, created_at
+    return song_id, resolved_title, created_at, None
 
 
 async def _save_song(
@@ -295,8 +309,7 @@ async def _save_song(
             )
             return
 
-    _last_submission[user.id] = now
-    song_id, resolved_title, created_at = await _create_song(
+    song_id, resolved_title, created_at, duplicate = await _create_song(
         message,
         kind=kind,
         title=title,
@@ -305,6 +318,15 @@ async def _save_song(
         class_name=class_name,
     )
 
+    if song_id is None and duplicate is not None:
+        label = row_text(duplicate)[:120] or "этот трек"
+        await message.answer(
+            f"⏭ Этот трек уже есть: заявка №{duplicate['id']} — "
+            f"«{html.escape(label)}».\nПовторно не добавляю."
+        )
+        return
+
+    _last_submission[user.id] = now
     lines = [f"✅ Принято! Заявка №{song_id}."]
     # Если человек прислал только ссылку — показываем, что за трек.
     if resolved_title and not meaningful_text(title or ""):
@@ -330,6 +352,16 @@ async def _save_song(
 def _part_url(part: str) -> str | None:
     match = URL_RE.search(part)
     return match.group(0).rstrip(".,;:!?)»\"'") if match else None
+
+
+def _duplicate_lines(skipped: list[tuple[str, object]], limit: int = 10) -> list[str]:
+    lines: list[str] = []
+    for part, duplicate in skipped[:limit]:
+        label = row_text(duplicate)[:80] or part[:80]
+        lines.append(f"• «{html.escape(label)}» — уже №{duplicate['id']}")
+    if len(skipped) > limit:
+        lines.append(f"…и ещё {len(skipped) - limit}")
+    return lines
 
 
 async def _save_batch(message: Message, bot: Bot, parts: list[str]) -> None:
@@ -366,10 +398,20 @@ async def _save_batch(message: Message, bot: Bot, parts: list[str]) -> None:
     urls = [_part_url(part) for part in allowed]
     resolved = await asyncio.gather(*(_resolve_link(url) for url in urls))
 
+    existing = await db.get_user_songs(user.id, limit=1000)
     songs: list[dict] = []
+    skipped: list[tuple[str, object]] = []
     for part, url, (resolved_title, resolved_via, link_key) in zip(
         allowed, urls, resolved
     ):
+        aliases = song_aliases(
+            title=part, resolved_title=resolved_title, url=url
+        )
+        duplicate = find_duplicate(existing + songs, aliases)
+        if duplicate is not None:
+            skipped.append((part, duplicate))
+            continue
+
         song_id = await db.add_song(
             user_id=user.id,
             username=user.username,
@@ -386,7 +428,24 @@ async def _save_batch(message: Message, bot: Bot, parts: list[str]) -> None:
             link_key=link_key,
             class_name=class_name,
         )
-        songs.append({"id": song_id, "title": part, "resolved": resolved_title})
+        songs.append(
+            {
+                "id": song_id,
+                "title": part,
+                "resolved": resolved_title,
+                "resolved_title": resolved_title,
+                "url": url,
+                "file_id": None,
+            }
+        )
+
+    if not songs:
+        lines = [
+            f"⏭ Новых заявок нет — все эти треки уже есть ({len(skipped)}):"
+        ]
+        lines += _duplicate_lines(skipped)
+        await message.answer("\n".join(lines))
+        return
 
     if len(songs) == 1:
         song = songs[0]
@@ -398,6 +457,9 @@ async def _save_batch(message: Message, bot: Bot, parts: list[str]) -> None:
             f"✅ Принял заявок: {len(songs)} "
             f"(№{songs[0]['id']}–№{songs[-1]['id']})."
         ]
+    if skipped:
+        lines += ["", f"⏭ Пропустил дубли ({len(skipped)}):"]
+        lines += _duplicate_lines(skipped)
     if len(allowed) < len(parts):
         lines.append(
             f"⚠️ Ещё {len(parts) - len(allowed)} не взял: лимит {MAX_SONGS_PER_USER} заявок."
@@ -563,7 +625,8 @@ async def cmd_help(message: Message) -> None:
         "<b>Как отправить заявку</b>",
         "Выбранный класс сохраняется за тобой, и все твои заявки — старые и новые — относятся к нему.",
         "Пришли в этот чат название песни, ссылку на трек или аудиофайл.",
-        "Бот сохранит заявку и передаст её организатору.",
+        "Бот сохранит заявку и передаст её организатору. Один и тот же трек "
+        "второй раз не добавится — бот покажет номер уже существующей заявки.",
         "",
         "Можно сразу список: каждая песня с новой строки (нумерация «1.» и «-» "
         "не мешает) или через «;» — бот разобьёт на отдельные заявки.",

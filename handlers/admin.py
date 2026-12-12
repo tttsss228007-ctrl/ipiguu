@@ -22,12 +22,11 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 import db
 from config import ADMIN_IDS, CLASSES, PAGE_SIZE, RESOLVE_LINKS
+from dedupe import row_aliases, row_text
 from links import (
     GENERIC_TEXTS,
     URL_RE,
-    meaningful_text,
     resolve_title,
-    url_key,
 )
 
 logger = logging.getLogger(__name__)
@@ -65,7 +64,7 @@ async def _render_list(
     for row in rows:
         icon = "✅" if row["status"] == "played" else "🕓"
         badge = f"🎓 {html.escape(row['class'])} · " if row["class"] else ""
-        title = html.escape(_song_text(row)[:60] or "аудиофайл")
+        title = html.escape(row_text(row)[:60] or "аудиофайл")
         if row["username"]:
             who = "@" + html.escape(row["username"])
         else:
@@ -97,6 +96,8 @@ ADMIN_HELP_TEXT = (
     "/played N — отметить заявку сыгранной\n"
     "/del N — удалить заявку\n"
     "/renumber — сжать номера заявок (1..N)\n"
+    "/dupes — показать повторы у одного человека\n"
+    "/dupes del — удалить повторы (оставить первый)\n"
     "/resolve URL — что бот видит в ссылке\n"
     "/enrich — добрать названия у старых ссылок\n"
     "/admin — этот список"
@@ -185,6 +186,76 @@ async def cmd_renumber(message: Message) -> None:
         await message.answer(f"🔢 Готово: заявки перенумерованы 1–{total}.")
 
 
+def _duplicate_groups(rows: list) -> list[list]:
+    """Повторы внутри заявок одного человека (разные люди — не дубли)."""
+    by_user: dict[int, list] = {}
+    for row in rows:
+        by_user.setdefault(row["user_id"], []).append(row)
+
+    groups: list[list] = []
+    for user_rows in by_user.values():
+        for group in _song_groups(user_rows):
+            if len(group) > 1:
+                groups.append(sorted(group, key=lambda row: row["id"]))
+    groups.sort(key=lambda group: (-len(group), group[0]["id"]))
+    return groups
+
+
+async def _send_chunks(message: Message, lines: list[str], limit: int = 3500) -> None:
+    chunk: list[str] = []
+    size = 0
+    for line in lines:
+        if chunk and size + len(line) + 1 > limit:
+            await message.answer("\n".join(chunk))
+            chunk, size = [], 0
+        chunk.append(line)
+        size += len(line) + 1
+    if chunk:
+        await message.answer("\n".join(chunk))
+
+
+@router.message(Command("dupes"))
+async def cmd_dupes(message: Message, command: CommandObject) -> None:
+    rows = await db.all_songs()
+    groups = _duplicate_groups(rows)
+    if not groups:
+        await message.answer("Дублей нет — у каждого человека все заявки разные.")
+        return
+
+    arg = (command.args or "").strip().lower()
+    if arg in {"del", "delete", "удалить", "чистка"}:
+        removed = 0
+        for group in groups:
+            for row in group[1:]:
+                if await db.delete_song(row["id"]):
+                    removed += 1
+        total = await db.renumber_songs()
+        if total:
+            await message.answer(
+                f"🗑 Удалено дублей: {removed}. "
+                f"Осталось заявок: {total} (номера 1–{total})."
+            )
+        else:
+            await message.answer(f"🗑 Удалено дублей: {removed}. Заявок не осталось.")
+        return
+
+    lines = [f"<b>🔁 Дубли заявок</b> · групп: {len(groups)}", ""]
+    for group in groups:
+        first = group[0]
+        who = (
+            "@" + first["username"]
+            if first["username"]
+            else (first["full_name"] or "без имени")
+        )
+        label = _display_label(group)[:90]
+        numbers = ", ".join(f"№{row['id']}" for row in group)
+        lines.append(f"<b>{html.escape(who)}</b> — {html.escape(label)}")
+        lines.append(f"{numbers} · оставить №{first['id']}")
+        lines.append("")
+    lines.append("Удалить лишние и перенумеровать: /dupes del")
+    await _send_chunks(message, lines)
+
+
 @router.message(Command("stats"))
 async def cmd_stats(message: Message) -> None:
     data = await db.stats()
@@ -248,58 +319,6 @@ async def cmd_export(message: Message) -> None:
     )
 
 
-# Слова-украшения, которые не меняют песню: «(Official Video)», «lyrics», «клип»…
-NOISE_RE = re.compile(
-    r"\b(?:official\s+(?:video|audio|music\s+video)|lyric\s+video|lyrics|"
-    r"клип|премьера|видео|video|audio|mv|hd|hq|4k|remaster(?:ed)?|"
-    r"официальн\w*|лирик\w*|текст\s+песни)\b",
-    re.IGNORECASE,
-)
-
-
-def _norm_title(text: str) -> str:
-    """Название песни в сравнимом виде: без ссылок, регистра и мусора."""
-    value = text.lower().replace("ё", "е").replace("_", " ")
-    value = URL_RE.sub(" ", value)
-    value = re.sub(
-        r"[\(\[]([^)\]]*)[\)\]]",
-        lambda m: " " + NOISE_RE.sub(" ", m.group(1)) + " ",
-        value,
-    )
-    value = NOISE_RE.sub(" ", value)
-    value = re.sub(r"[^\w\s]+", " ", value)
-    value = re.sub(r"\s+", " ", value).strip()
-    return value
-
-
-def _song_text(row) -> str:
-    """Что человек прислал: текст заявки или ссылку."""
-    raw = (row["title"] or "").strip()
-    resolved = (row["resolved_title"] or "").strip()
-    if resolved and not meaningful_text(raw):
-        return resolved
-    return raw or resolved or (row["url"] or "").strip()
-
-
-def _song_aliases(row) -> list[str]:
-    """Все варианты, по которым заявку можно узнать: название и ссылка."""
-    aliases: list[str] = []
-    for value in (row["title"] or "", row["resolved_title"] or ""):
-        normalized = _norm_title(value)
-        if len(normalized) < 3 or normalized in GENERIC_TEXTS:
-            continue
-        aliases.append("t:" + normalized)
-        # «Артист — трек» и «трек — артист» — одна песня.
-        words = normalized.split()
-        if len(words) >= 4:
-            aliases.append("s:" + " ".join(sorted(words)))
-    if row["url"]:
-        aliases.append(url_key(row["url"]))
-    if not aliases and row["file_id"]:
-        aliases.append("f:" + str(row["file_id"]))
-    return aliases
-
-
 def _song_groups(rows: list) -> list[list]:
     """Группы одинаковых заявок: склейка и по названию, и по ссылке."""
     parent = list(range(len(rows)))
@@ -317,7 +336,7 @@ def _song_groups(rows: list) -> list[list]:
 
     seen: dict[str, int] = {}
     for index, row in enumerate(rows):
-        for alias in _song_aliases(row):
+        for alias in row_aliases(row):
             if alias in seen:
                 union(index, seen[alias])
             else:
@@ -353,7 +372,7 @@ def _display_label(members: list) -> str:
     if links:
         return Counter(links).most_common(1)[0][0]
     for row in members:
-        text = _song_text(row)
+        text = row_text(row)
         if text:
             return text
     return "аудиофайл"
@@ -411,7 +430,7 @@ def _build_csv(rows: list) -> bytes:
         writer.writerow(
             [
                 row["url"] or "",
-                _song_text(row),
+                row_text(row),
                 row["class"] or "",
                 _who(row),
             ]

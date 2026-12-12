@@ -51,10 +51,13 @@ GENERIC_TEXTS = {
     "вот трек", "это трек", "эта песня", "вот песня", "слушай трек",
     "вот ссылка", "ссылка на трек",
     "список", "список песен", "треки", "песни", "заявки", "плейлист",
+    "аудиофайл", "аудио файл", "audio file",
 }
 
 MAX_TITLE_LENGTH = 200
 MAX_RESPONSE_BYTES = 512 * 1024
+# Страница Яндекс.Музыки большая, а og:title в ней может быть глубоко в <head>.
+YANDEX_PAGE_LIMIT = 1024 * 1024
 CACHE_LIMIT = 512
 
 USER_AGENT = (
@@ -119,6 +122,8 @@ JUNK_TITLES = {
     "вконтакте",
     "vk",
     "яндекс музыка",
+    "yandex music",
+    "ошибка",
     "before you continue to youtube",
 }
 
@@ -249,13 +254,30 @@ def _session() -> aiohttp.ClientSession:
     )
 
 
+async def _read_body(response: aiohttp.ClientResponse, limit: int) -> bytes:
+    """Читает тело ответа целиком (до limit байт).
+
+    Просто response.content.read(n) отдаёт лишь первый доступный кусок,
+    а не n байт, поэтому большие страницы обрезались.
+    """
+    chunks: list[bytes] = []
+    total = 0
+    while total < limit:
+        chunk = await response.content.read(min(65536, limit - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
+
+
 async def _get_json(
     session: aiohttp.ClientSession, url: str, params: dict | None = None
 ):
     async with session.get(url, params=params) as response:
         if response.status != 200:
             return None
-        raw = await response.content.read(MAX_RESPONSE_BYTES)
+        raw = await _read_body(response, MAX_RESPONSE_BYTES)
         try:
             return json.loads(raw.decode("utf-8", "replace"))
         except ValueError:
@@ -263,12 +285,15 @@ async def _get_json(
 
 
 async def _get_text(
-    session: aiohttp.ClientSession, url: str, params: dict | None = None
+    session: aiohttp.ClientSession,
+    url: str,
+    params: dict | None = None,
+    limit: int = MAX_RESPONSE_BYTES,
 ) -> str | None:
     async with session.get(url, params=params) as response:
         if response.status != 200:
             return None
-        raw = await response.content.read(MAX_RESPONSE_BYTES)
+        raw = await _read_body(response, limit)
         return _decode(raw, response.charset)
 
 
@@ -290,6 +315,86 @@ def _meta_title(page: str) -> str | None:
     return None
 
 
+def _meta_content(page: str, *names: str) -> str | None:
+    """Значение meta-тега по property/name: og:title, description и т.п.
+
+    Аргументы задают приоритет: og:description важнее обычного description,
+    даже если последний стоит в странице раньше.
+    """
+    wanted = {name.lower() for name in names}
+    found: dict[str, str] = {}
+    for tag in META_TAG_RE.finditer(page):
+        text = tag.group(0)
+        match = re.search(
+            r"""(?:property|name)\s*=\s*(["'])(.*?)\1""", text, re.IGNORECASE
+        )
+        if not match:
+            continue
+        key = match.group(2).lower()
+        if key in found or key not in wanted:
+            continue
+        content = META_CONTENT_RE.search(text)
+        if content:
+            value = html_lib.unescape(
+                content.group(1) or content.group(2) or ""
+            ).strip()
+            if value:
+                found[key] = value
+    for name in names:
+        if name.lower() in found:
+            return found[name.lower()]
+    return None
+
+
+def _translate_url(url: str) -> str:
+    """Прокси Google Translate: страница Яндекса доступна и с зарубежного IP."""
+    parsed = urlparse(url)
+    if not parsed.netloc:
+        return url
+    host = parsed.netloc.replace(".", "-") + ".translate.goog"
+    path = parsed.path or "/"
+    return f"https://{host}{path}?_x_tr_sl=ru&_x_tr_tl=en&_x_tr_hl=en"
+
+
+def _yandex_page_urls(url: str) -> list[str]:
+    # Прокси Translate идёт первым: страница Яндекса с зарубежного IP часто
+    # отдаёт заглушку, а через translate.goog видны нормальные OG-теги.
+    international = re.sub(r"//music\.yandex\.[a-z.]+", "//music.yandex.com", url)
+    candidates = [_translate_url(url), url, international]
+    return list(dict.fromkeys(candidates))
+
+
+def _is_junk_title(title: str) -> bool:
+    low = (title or "").strip().lower()
+    if not low or low in JUNK_TITLES:
+        return True
+    return low.startswith("яндекс музыка") or low.startswith("yandex music")
+
+
+def _yandex_page_title(page: str) -> str | None:
+    """Название трека из OG-тегов страницы Яндекс.Музыки."""
+    title = clean_title(_meta_content(page, "og:title", "twitter:title") or "")
+    if not title or _is_junk_title(title):
+        match = HTML_TITLE_RE.search(page)
+        if match:
+            title = clean_title(re.sub(r"\s+", " ", match.group(1)))
+    if not title or _is_junk_title(title):
+        return None
+
+    # og:description у трека: «Михаил Круг • Трек • 1999».
+    description = _meta_content(
+        page, "og:description", "twitter:description", "description"
+    ) or ""
+    artist = clean_title(re.split(r"[•|]", description)[0])
+    if (
+        artist
+        and artist.lower() not in {"трек", "track", "альбом", "album"}
+        and artist.lower() not in title.lower()
+    ):
+        return clean_title(f"{artist} — {title}")
+    return title
+
+
 async def _bare_og(session: aiohttp.ClientSession, url: str) -> str | None:
     page = await _get_text(session, url)
     if not page:
@@ -298,7 +403,7 @@ async def _bare_og(session: aiohttp.ClientSession, url: str) -> str | None:
     if not title:
         return None
     title = clean_title(title)
-    if not title or title.lower() in JUNK_TITLES:
+    if _is_junk_title(title):
         return None
     return title
 
@@ -423,28 +528,40 @@ async def _deezer(session: aiohttp.ClientSession, track_id: str) -> str | None:
     return track or artist or None
 
 
-async def _yandex(session: aiohttp.ClientSession, track_id: str) -> str | None:
-    """Яндекс.Музыка: открытый API отдаёт метаданные без токена."""
+async def _yandex(
+    session: aiohttp.ClientSession, track_id: str, url: str
+) -> str | None:
+    """Яндекс.Музыка: открытый API, иначе OG-теги страницы трека.
+
+    Из Европы api.music.yandex.net отдаёт 451 (геоблокировка), поэтому есть
+    фолбэк через прокси Google Translate: обычная страница снаружи доступна.
+    """
     data = await _get_json(
         session, f"https://api.music.yandex.net/tracks/{track_id}"
     )
     tracks = (data or {}).get("result")
-    if not isinstance(tracks, list) or not tracks:
-        return None
-    track = tracks[0]
-    if not isinstance(track, dict):
-        return None
+    if isinstance(tracks, list) and tracks and isinstance(tracks[0], dict):
+        track = tracks[0]
+        title = clean_title(track.get("title") or "")
+        artists = [
+            clean_title(artist.get("name") or "")
+            for artist in track.get("artists") or []
+            if isinstance(artist, dict)
+        ]
+        artists = [artist for artist in artists if artist]
+        if title and artists:
+            return clean_title(f"{', '.join(artists)} — {title}")
+        if title:
+            return title
 
-    title = clean_title(track.get("title") or "")
-    artists = [
-        clean_title(artist.get("name") or "")
-        for artist in track.get("artists") or []
-        if isinstance(artist, dict)
-    ]
-    artists = [artist for artist in artists if artist]
-    if title and artists:
-        return clean_title(f"{', '.join(artists)} — {title}")
-    return title or None
+    for page_url in _yandex_page_urls(url):
+        page = await _get_text(session, page_url, limit=YANDEX_PAGE_LIMIT)
+        if not page or "showcaptcha" in page:
+            continue
+        title = _yandex_page_title(page)
+        if title:
+            return title
+    return None
 
 
 async def _resolve(session: aiohttp.ClientSession, url: str) -> tuple[str, str] | None:
@@ -479,7 +596,7 @@ async def _resolve(session: aiohttp.ClientSession, url: str) -> tuple[str, str] 
         return title, "deezer"
 
     match = YANDEX_RE.search(url)
-    if match and (title := await _yandex(session, match.group(1))):
+    if match and (title := await _yandex(session, match.group(1), url)):
         return title, "yandex"
 
     # Яндекс.Музыка с российского домена часто недоступна с зарубежного IP.
