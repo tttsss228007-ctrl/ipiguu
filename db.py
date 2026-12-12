@@ -29,20 +29,43 @@ CREATE TABLE IF NOT EXISTS songs (
     url TEXT,
     file_id TEXT,
     created_at TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'new'
+    status TEXT NOT NULL DEFAULT 'new',
+    resolved_title TEXT,
+    resolved_via TEXT,
+    url_key TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_songs_user_id ON songs(user_id);
 CREATE INDEX IF NOT EXISTS idx_songs_status ON songs(status);
 """
+
+# Колонки, которые появились позже: добавляем в старую базу на месте.
+MIGRATIONS = (
+    ("resolved_title", "TEXT"),
+    ("resolved_via", "TEXT"),
+    ("url_key", "TEXT"),
+)
 
 
 def now_str() -> str:
     return datetime.now(_TZ).strftime("%Y-%m-%d %H:%M:%S")
 
 
+async def _migrate(db: aiosqlite.Connection) -> None:
+    cursor = await db.execute("PRAGMA table_info(songs)")
+    columns = {row[1] for row in await cursor.fetchall()}
+    for name, ddl in MIGRATIONS:
+        if name in columns:
+            continue
+        await db.execute(f"ALTER TABLE songs ADD COLUMN {name} {ddl}")
+
+
 async def init_db() -> None:
     async with aiosqlite.connect(DB_PATH) as db:
         await db.executescript(SCHEMA)
+        await _migrate(db)
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_songs_url_key ON songs(url_key)"
+        )
         await db.commit()
 
 
@@ -58,14 +81,18 @@ async def add_song(
     url: str | None,
     file_id: str | None,
     created_at: str,
+    resolved_title: str | None = None,
+    resolved_via: str | None = None,
+    link_key: str | None = None,
 ) -> int:
     async with aiosqlite.connect(DB_PATH) as db:
         cursor = await db.execute(
             """
             INSERT INTO songs
                 (user_id, username, full_name, chat_id, message_id,
-                 kind, title, url, file_id, created_at, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new')
+                 kind, title, url, file_id, created_at, status,
+                 resolved_title, resolved_via, url_key)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?, ?)
             """,
             (
                 user_id,
@@ -78,6 +105,9 @@ async def add_song(
                 url,
                 file_id,
                 created_at,
+                resolved_title,
+                resolved_via,
+                link_key,
             ),
         )
         await db.commit()
@@ -178,3 +208,52 @@ async def all_songs() -> list[aiosqlite.Row]:
         db.row_factory = aiosqlite.Row
         cursor = await db.execute("SELECT * FROM songs ORDER BY id ASC")
         return list(await cursor.fetchall())
+
+
+async def find_title_by_url_key(link_key: str) -> str | None:
+    """Если этот трек уже разбирали — берём название из базы, без сети."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(
+            """
+            SELECT resolved_title FROM songs
+            WHERE url_key = ? AND resolved_title IS NOT NULL AND resolved_title != ''
+            ORDER BY id DESC LIMIT 1
+            """,
+            (link_key,),
+        )
+        row = await cursor.fetchone()
+        return str(row[0]) if row else None
+
+
+def _missing_titles_query(force: bool) -> str:
+    query = "SELECT * FROM songs WHERE url IS NOT NULL AND url != ''"
+    if not force:
+        query += " AND (resolved_title IS NULL OR resolved_title = '')"
+    return query + " ORDER BY id ASC"
+
+
+async def songs_missing_titles(force: bool = False) -> list[aiosqlite.Row]:
+    """Заявки-ссылки, у которых ещё нет названия трека."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute(_missing_titles_query(force))
+        return list(await cursor.fetchall())
+
+
+async def count_songs_missing_titles(force: bool = False) -> int:
+    query = _missing_titles_query(force)
+    query = "SELECT COUNT(*) FROM (" + query + ")"
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(query)
+        row = await cursor.fetchone()
+        return int(row[0]) if row else 0
+
+
+async def set_resolved_title(song_id: int, title: str, via: str | None) -> bool:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(
+            "UPDATE songs SET resolved_title = ?, resolved_via = ? WHERE id = ?",
+            (title, via, song_id),
+        )
+        await db.commit()
+        return cursor.rowcount > 0

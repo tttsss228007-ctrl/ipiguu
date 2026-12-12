@@ -44,6 +44,7 @@ async def main() -> None:
         # На случай, если у бота был включён webhook — polling с ним не работает.
         await bot.delete_webhook(drop_pending_updates=True)
         logger.info("Бот запущен. Событие: %s", EVENT_NAME)
+        await admin.enrich_on_startup(bot)
         await dispatcher.start_polling(bot)
     finally:
         await bot.session.close()

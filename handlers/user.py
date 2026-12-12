@@ -15,6 +15,14 @@ from config import (
     ADMIN_IDS,
     MAX_SONGS_PER_USER,
     RATE_LIMIT_SECONDS,
+    RESOLVE_LINKS,
+)
+from links import (
+    clean_file_name,
+    clean_title,
+    meaningful_text,
+    resolve_title,
+    url_key,
 )
 
 logger = logging.getLogger(__name__)
@@ -48,6 +56,15 @@ def _full_name(message: Message) -> str:
     return " ".join(part for part in parts if part).strip() or "без имени"
 
 
+def _row_title(row) -> str:
+    """Как показать заявку: текст человека, иначе найденное название, иначе ссылка."""
+    raw = (row["title"] or "").strip()
+    resolved = (row["resolved_title"] or "").strip()
+    if resolved and not meaningful_text(raw):
+        return resolved
+    return raw or resolved or (row["url"] or "").strip() or "аудиофайл"
+
+
 async def _notify_admin(
     bot: Bot,
     *,
@@ -57,6 +74,7 @@ async def _notify_admin(
     title: str | None,
     url: str | None,
     created_at: str,
+    resolved_title: str | None = None,
 ) -> None:
     if not ADMIN_IDS:
         return
@@ -77,6 +95,8 @@ async def _notify_admin(
     ]
     if title:
         lines.append(f"📝 {html.escape(title)}")
+    if resolved_title and resolved_title != title:
+        lines.append(f"🎧 {html.escape(resolved_title)}")
     if url:
         lines.append(f"🌐 {html.escape(url)}")
 
@@ -97,6 +117,24 @@ async def _notify_admin(
             logger.exception(
                 "Не удалось отправить заявку №%s админу %s", song_id, admin_id
             )
+
+
+async def _resolve_link(url: str | None) -> tuple[str | None, str | None, str | None]:
+    """Название трека по ссылке: (название, источник, ключ ссылки)."""
+    if not url:
+        return None, None, None
+
+    link_key = url_key(url)
+    known = await db.find_title_by_url_key(link_key)
+    if known:
+        return known, "db", link_key
+    if not RESOLVE_LINKS:
+        return None, None, link_key
+
+    found = await resolve_title(url)
+    if found:
+        return found[0], found[1], link_key
+    return None, None, link_key
 
 
 async def _save_song(
@@ -129,6 +167,7 @@ async def _save_song(
 
     _last_submission[user.id] = now
     created_at = db.now_str()
+    resolved_title, resolved_via, link_key = await _resolve_link(url)
 
     song_id = await db.add_song(
         user_id=user.id,
@@ -141,13 +180,20 @@ async def _save_song(
         url=url,
         file_id=file_id,
         created_at=created_at,
+        resolved_title=resolved_title,
+        resolved_via=resolved_via,
+        link_key=link_key,
     )
 
-    await message.answer(
-        f"✅ Принято! Заявка №{song_id}.\n"
-        "Хочешь добавить ещё — просто пришли следующий трек.\n"
-        "Свои заявки можно посмотреть командой /my"
-    )
+    lines = [f"✅ Принято! Заявка №{song_id}."]
+    # Если человек прислал только ссылку — показываем, что за трек.
+    if resolved_title and not meaningful_text(title or ""):
+        lines.append(f"🎵 {html.escape(resolved_title)}")
+    lines += [
+        "Хочешь добавить ещё — просто пришли следующий трек.",
+        "Свои заявки можно посмотреть командой /my",
+    ]
+    await message.answer("\n".join(lines))
     await _notify_admin(
         bot,
         song_id=song_id,
@@ -156,6 +202,7 @@ async def _save_song(
         title=title,
         url=url,
         created_at=created_at,
+        resolved_title=resolved_title,
     )
 
 
@@ -171,7 +218,10 @@ async def cmd_start(message: Message) -> None:
     ]
 
     if message.from_user and message.from_user.id in ADMIN_IDS:
-        lines += ["", "👑 Ты админ. Команды: /list /top /export /stats /played /del"]
+        lines += [
+            "",
+            "👑 Ты админ. Команды: /list /top /export /stats /played /del /resolve /enrich",
+        ]
 
     await message.answer("\n".join(lines))
 
@@ -210,7 +260,7 @@ async def cmd_my(message: Message) -> None:
     lines = [f"<b>Твои заявки</b> ({len(rows)}):", ""]
     for row in rows:
         icon = "✅" if row["status"] == "played" else "🕓"
-        title = html.escape((row["title"] or row["url"] or "аудиофайл")[:120])
+        title = html.escape(_row_title(row)[:120])
         lines.append(f"{icon} <b>№{row['id']}</b> — {title}")
     lines += ["", "🕓 — ещё не сыграна · ✅ — уже сыграна"]
 
@@ -227,10 +277,12 @@ async def handle_audio(message: Message, bot: Bot) -> None:
     audio = message.audio
     if audio is None:
         return
-    parts = [audio.performer, audio.title]
-    title = " — ".join(part for part in parts if part).strip()
-    if not title:
-        title = audio.file_name or "Аудиофайл"
+    parts = [(audio.performer or "").strip(), (audio.title or "").strip()]
+    combined = " — ".join(part for part in parts if part)
+    if meaningful_text(combined):
+        title = clean_title(combined)
+    else:
+        title = clean_file_name(audio.file_name or "") or "Аудиофайл"
     await _save_song(message, bot, kind="audio", title=title, file_id=audio.file_id)
 
 
@@ -251,7 +303,7 @@ async def handle_document(message: Message, bot: Bot) -> None:
         )
         return
 
-    title = document.file_name or "Аудиофайл"
+    title = clean_file_name(document.file_name or "") or "Аудиофайл"
     await _save_song(message, bot, kind="audio", title=title, file_id=document.file_id)
 
 

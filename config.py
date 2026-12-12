@@ -30,6 +30,13 @@ def _float_env(name: str, default: float) -> float:
         return default
 
 
+def _bool_env(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in {"0", "false", "no", "off", ""}
+
+
 def _ids_env(name: str) -> tuple[int, ...]:
     # ADMIN_ID допускает несколько ID через запятую или точку с запятой.
     raw = os.getenv(name, "")
@@ -60,6 +67,11 @@ EVENT_NAME = os.getenv("EVENT_NAME", "Дисс на Святенко").strip() o
 MAX_SONGS_PER_USER = _int_env("MAX_SONGS_PER_USER", 20)
 RATE_LIMIT_SECONDS = _float_env("RATE_LIMIT_SECONDS", 3)
 TIMEZONE = os.getenv("TIMEZONE", "Europe/Moscow").strip() or "Europe/Moscow"
+
+# Подтягивать название трека по ссылке (YouTube, Spotify, Apple, Deezer, OG-теги).
+RESOLVE_LINKS = _bool_env("RESOLVE_LINKS", True)
+# Сколько секунд ждём ответ сайта, прежде чем сохранить заявку без названия.
+RESOLVE_TIMEOUT = _float_env("RESOLVE_TIMEOUT", 5)
 
 # Сколько заявок показывать на одной странице /list.
 PAGE_SIZE = 10

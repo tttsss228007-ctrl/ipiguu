@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import csv
 import html
 import io
@@ -8,7 +9,7 @@ import re
 from collections import Counter
 from datetime import datetime
 
-from aiogram import F, Router
+from aiogram import Bot, F, Router
 from aiogram.enums import ChatType
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (
@@ -20,7 +21,14 @@ from aiogram.types import (
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 import db
-from config import ADMIN_IDS, PAGE_SIZE
+from config import ADMIN_IDS, PAGE_SIZE, RESOLVE_LINKS
+from links import (
+    GENERIC_TEXTS,
+    URL_RE,
+    meaningful_text,
+    resolve_title,
+    url_key,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +64,7 @@ async def _render_list(
     lines = [f"<b>Заявки</b> · стр. {page}/{pages} · всего {total}", ""]
     for row in rows:
         icon = "✅" if row["status"] == "played" else "🕓"
-        title = html.escape((row["title"] or row["url"] or "аудиофайл")[:60])
+        title = html.escape(_song_text(row)[:60] or "аудиофайл")
         if row["username"]:
             who = "@" + html.escape(row["username"])
         else:
@@ -88,7 +96,9 @@ async def cmd_admin_help(message: Message) -> None:
         "/export — CSV: ссылка, текст, время\n"
         "/stats — статистика\n"
         "/played N — отметить заявку сыгранной\n"
-        "/del N — удалить заявку\n\n"
+        "/del N — удалить заявку\n"
+        "/resolve URL — что бот видит в ссылке\n"
+        "/enrich — добрать названия у старых ссылок\n\n"
         "Номера заявок видны в /list и в уведомлениях."
     )
 
@@ -177,36 +187,12 @@ async def cmd_export(message: Message) -> None:
     )
 
 
-URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 # Слова-украшения, которые не меняют песню: «(Official Video)», «lyrics», «клип»…
 NOISE_RE = re.compile(
     r"\b(?:official\s+(?:video|audio|music\s+video)|lyric\s+video|lyrics|"
     r"клип|премьера|видео|video|audio|mv|hd|hq|4k|remaster(?:ed)?|"
     r"официальн\w*|лирик\w*|текст\s+песни)\b",
     re.IGNORECASE,
-)
-# Просто «вот трек» без названия — не повод склеивать разные заявки.
-GENERIC_TEXTS = {
-    "вот", "трек", "песня", "ссылка", "слушай", "это", "держи", "музыка",
-    "music", "song", "track", "audio", "video",
-    "вот трек", "это трек", "эта песня", "вот песня", "слушай трек",
-    "вот ссылка", "ссылка на трек",
-}
-# Один трек на разных площадках/с параметрами — приводим к одному ключу.
-URL_PATTERNS = (
-    (
-        re.compile(
-            r"(?:youtube\.com/(?:watch\?[^#]*?v=|shorts/|embed/|live/)|"
-            r"youtu\.be/)([A-Za-z0-9_-]{6,})",
-            re.IGNORECASE,
-        ),
-        "yt",
-    ),
-    (re.compile(r"open\.spotify\.com/(?:intl-[\w-]+/)?track/([A-Za-z0-9]+)", re.IGNORECASE), "sp"),
-    (re.compile(r"music\.yandex\.[a-z.]+/album/(\d+)/track/(\d+)", re.IGNORECASE), "ya"),
-    (re.compile(r"music\.yandex\.[a-z.]+/track/(\d+)", re.IGNORECASE), "ya"),
-    (re.compile(r"soundcloud\.com/([^/?#]+/[^/?#]+)", re.IGNORECASE), "sc"),
-    (re.compile(r"music\.apple\.com/[^/]+/song/[^/]+/(\d+)", re.IGNORECASE), "am"),
 )
 
 
@@ -225,30 +211,29 @@ def _norm_title(text: str) -> str:
     return value
 
 
-def _url_key(url: str) -> str:
-    value = url.strip()
-    for pattern, kind in URL_PATTERNS:
-        match = pattern.search(value)
-        if match:
-            ids = ":".join(group.lower() for group in match.groups())
-            return f"u:{kind}:{ids}"
-    base = re.sub(r"[?#].*$", "", value).rstrip("/").lower()
-    return "u:" + base
-
-
 def _song_text(row) -> str:
     """Что человек прислал: текст заявки или ссылку."""
-    return (row["title"] or "").strip() or (row["url"] or "").strip()
+    raw = (row["title"] or "").strip()
+    resolved = (row["resolved_title"] or "").strip()
+    if resolved and not meaningful_text(raw):
+        return resolved
+    return raw or resolved or (row["url"] or "").strip()
 
 
 def _song_aliases(row) -> list[str]:
     """Все варианты, по которым заявку можно узнать: название и ссылка."""
     aliases: list[str] = []
-    normalized = _norm_title(row["title"] or "")
-    if len(normalized) >= 3 and normalized not in GENERIC_TEXTS:
+    for value in (row["title"] or "", row["resolved_title"] or ""):
+        normalized = _norm_title(value)
+        if len(normalized) < 3 or normalized in GENERIC_TEXTS:
+            continue
         aliases.append("t:" + normalized)
+        # «Артист — трек» и «трек — артист» — одна песня.
+        words = normalized.split()
+        if len(words) >= 4:
+            aliases.append("s:" + " ".join(sorted(words)))
     if row["url"]:
-        aliases.append(_url_key(row["url"]))
+        aliases.append(url_key(row["url"]))
     if not aliases and row["file_id"]:
         aliases.append("f:" + str(row["file_id"]))
     return aliases
@@ -284,7 +269,15 @@ def _song_groups(rows: list) -> list[list]:
 
 
 def _display_label(members: list) -> str:
-    """Красивое название группы: текст важнее ссылки."""
+    """Красивое название группы: найденное имя трека важнее всего."""
+    resolved = [
+        row["resolved_title"].strip()
+        for row in members
+        if (row["resolved_title"] or "").strip()
+    ]
+    if resolved:
+        return Counter(resolved).most_common(1)[0][0]
+
     titles: list[str] = []
     links: list[str] = []
     for row in members:
@@ -348,3 +341,99 @@ def _build_csv(rows: list) -> bytes:
         writer.writerow([row["url"] or "", _song_text(row), row["created_at"]])
 
     return buffer.getvalue().encode("utf-8")
+
+
+@router.message(Command("resolve"))
+async def cmd_resolve(message: Message, command: CommandObject) -> None:
+    raw = (command.args or "").strip()
+    match = URL_RE.search(raw)
+    if not match:
+        await message.answer("Пришли ссылку: <code>/resolve https://…</code>")
+        return
+
+    await message.answer("🔎 Смотрю ссылку…")
+    found = await resolve_title(match.group(0).rstrip(".,;:!?)»\"'"))
+    if not found:
+        await message.answer("Не получилось вытащить название — заявка сохранится как есть.")
+        return
+    title, source = found
+    await message.answer(
+        f"🎵 {html.escape(title)}\n<i>источник: {html.escape(source)}</i>"
+    )
+
+
+_enrich_lock = asyncio.Lock()
+_enrich_task: asyncio.Task | None = None
+
+
+async def _notify_admins(bot: Bot, text: str) -> None:
+    for admin_id in ADMIN_IDS:
+        try:
+            await bot.send_message(admin_id, text)
+        except Exception:
+            logger.exception("Не удалось отправить сообщение админу %s", admin_id)
+
+
+async def _run_enrich(bot: Bot, force: bool) -> None:
+    done = failed = 0
+    try:
+        async with _enrich_lock:
+            rows = await db.songs_missing_titles(force=force)
+            for row in rows:
+                found = await resolve_title(row["url"] or "")
+                if found and await db.set_resolved_title(row["id"], found[0], found[1]):
+                    done += 1
+                else:
+                    failed += 1
+                await asyncio.sleep(0.5)
+    except Exception:
+        logger.exception("Разбор названий по ссылкам сорвался")
+        await _notify_admins(bot, "⚠️ Разбор ссылок сорвался, подробности в логах.")
+        return
+
+    if done or failed:
+        text = f"🔗 Разбор ссылок: {done} из {done + failed} готово."
+        if failed:
+            text += f"\n{failed} не отдали название — остались как были."
+        await _notify_admins(bot, text)
+
+
+def start_enrich(bot: Bot, *, force: bool = False) -> bool:
+    """Запускает разбор в фоне. False — если он уже идёт."""
+    global _enrich_task
+    if _enrich_task is not None and not _enrich_task.done():
+        return False
+    _enrich_task = asyncio.create_task(_run_enrich(bot, force))
+    return True
+
+
+async def enrich_on_startup(bot: Bot) -> None:
+    """После деплоя догоняем названия у ссылок, сохранённых раньше."""
+    if not RESOLVE_LINKS:
+        return
+    try:
+        pending = await db.count_songs_missing_titles()
+    except Exception:
+        logger.exception("Не удалось посчитать ссылки без названий")
+        return
+    if not pending:
+        return
+    logger.info("Разбираю названия старых ссылок: %s", pending)
+    start_enrich(bot)
+
+
+@router.message(Command("enrich"))
+async def cmd_enrich(message: Message, command: CommandObject, bot: Bot) -> None:
+    if not RESOLVE_LINKS:
+        await message.answer("Разбор ссылок выключен: <code>RESOLVE_LINKS=0</code>.")
+        return
+
+    force = (command.args or "").strip().lower() in {"force", "all", "все", "заново"}
+    pending = await db.count_songs_missing_titles(force=force)
+    if not pending:
+        await message.answer("Все ссылки уже разобраны.")
+        return
+    if not start_enrich(bot, force=force):
+        await message.answer("Разбор уже идёт, дождись отчёта.")
+        return
+    await message.answer(f"🔗 Разбираю ссылок: {pending}. Напишу, когда закончу.")
