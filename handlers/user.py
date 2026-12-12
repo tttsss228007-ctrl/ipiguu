@@ -25,6 +25,7 @@ from config import (
     RATE_LIMIT_SECONDS,
     RESOLVE_LINKS,
 )
+from handlers.admin import ADMIN_HELP_TEXT
 from links import (
     clean_file_name,
     clean_title,
@@ -575,6 +576,8 @@ async def cmd_help(message: Message) -> None:
         "",
         "Заявки других людей увидеть нельзя.",
     ]
+    if message.from_user and message.from_user.id in ADMIN_IDS:
+        lines += ["", "<b>👑 Админ-команды</b>", ADMIN_HELP_TEXT]
     await message.answer("\n".join(lines))
 
 

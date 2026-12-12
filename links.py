@@ -1,8 +1,8 @@
 """Ссылки на треки: ключи для склейки и получение названия.
 
 Название берём без API-ключей: oEmbed у YouTube/SoundCloud, embed-страница
-Spotify, iTunes Lookup у Apple Music, открытый API Deezer, а для остальных
-сайтов — OpenGraph-теги обычной страницы.
+Spotify, iTunes Lookup у Apple Music, открытый API Deezer и Яндекс.Музыки,
+а для остальных сайтов — OpenGraph-теги обычной страницы.
 """
 
 from __future__ import annotations
@@ -33,8 +33,13 @@ URL_PATTERNS = (
         "yt",
     ),
     (re.compile(r"open\.spotify\.com/(?:intl-[\w-]+/)?track/([A-Za-z0-9]+)", re.IGNORECASE), "sp"),
-    (re.compile(r"music\.yandex\.[a-z.]+/album/(\d+)/track/(\d+)", re.IGNORECASE), "ya"),
-    (re.compile(r"music\.yandex\.[a-z.]+/track/(\d+)", re.IGNORECASE), "ya"),
+    (
+        re.compile(
+            r"music\.yandex\.[a-z.]+/(?:album/\d+/)?track/(\d+)",
+            re.IGNORECASE,
+        ),
+        "ya",
+    ),
     (re.compile(r"soundcloud\.com/([^/?#]+/[^/?#]+)", re.IGNORECASE), "sc"),
     (re.compile(r"music\.apple\.com/[^/]+/song/[^/]+/(\d+)", re.IGNORECASE), "am"),
 )
@@ -80,9 +85,12 @@ HTML_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTA
 
 # Отдельные идентификаторы для резолверов.
 YOUTUBE_RE = re.compile(
-    r"(?:youtube\.com/(?:watch\?[^#]*?[?&]v=|shorts/|embed/|live/|v/)|"
+    r"(?:youtube\.com/(?:watch\?[^#]*?v=|shorts/|embed/|live/|v/)|"
     r"youtu\.be/)([A-Za-z0-9_-]{6,})",
     re.IGNORECASE,
+)
+YANDEX_RE = re.compile(
+    r"music\.yandex\.[a-z.]+/(?:album/\d+/)?track/(\d+)", re.IGNORECASE
 )
 SPOTIFY_RE = re.compile(
     r"open\.spotify\.com/(?:intl-[\w-]+/)?track/([A-Za-z0-9]+)", re.IGNORECASE
@@ -415,10 +423,37 @@ async def _deezer(session: aiohttp.ClientSession, track_id: str) -> str | None:
     return track or artist or None
 
 
+async def _yandex(session: aiohttp.ClientSession, track_id: str) -> str | None:
+    """Яндекс.Музыка: открытый API отдаёт метаданные без токена."""
+    data = await _get_json(
+        session, f"https://api.music.yandex.net/tracks/{track_id}"
+    )
+    tracks = (data or {}).get("result")
+    if not isinstance(tracks, list) or not tracks:
+        return None
+    track = tracks[0]
+    if not isinstance(track, dict):
+        return None
+
+    title = clean_title(track.get("title") or "")
+    artists = [
+        clean_title(artist.get("name") or "")
+        for artist in track.get("artists") or []
+        if isinstance(artist, dict)
+    ]
+    artists = [artist for artist in artists if artist]
+    if title and artists:
+        return clean_title(f"{', '.join(artists)} — {title}")
+    return title or None
+
+
 async def _resolve(session: aiohttp.ClientSession, url: str) -> tuple[str, str] | None:
     match = YOUTUBE_RE.search(url)
-    if match and (title := await _youtube(session, url)):
-        return title, "youtube"
+    if match:
+        # Плейлистные параметры (&list=, &start_radio=) oEmbed не нужны.
+        clean_url = f"https://www.youtube.com/watch?v={match.group(1)}"
+        if title := await _youtube(session, clean_url):
+            return title, "youtube"
 
     if SOUNDCLOUD_RE.search(url) and (title := await _soundcloud(session, url)):
         return title, "soundcloud"
@@ -442,6 +477,10 @@ async def _resolve(session: aiohttp.ClientSession, url: str) -> tuple[str, str] 
     match = DEEZER_RE.search(url)
     if match and (title := await _deezer(session, match.group(1))):
         return title, "deezer"
+
+    match = YANDEX_RE.search(url)
+    if match and (title := await _yandex(session, match.group(1))):
+        return title, "yandex"
 
     # Яндекс.Музыка с российского домена часто недоступна с зарубежного IP.
     # YouTube/Spotify сюда не пускаем: их страницы отдают заглушки, а не трек.

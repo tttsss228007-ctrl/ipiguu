@@ -87,22 +87,29 @@ async def _render_list(
     return "\n".join(lines), markup
 
 
+# Один список для /admin, /ahelp и админской части /help.
+ADMIN_HELP_TEXT = (
+    "/list [стр.] — все заявки\n"
+    "/top [N] — самые частые заявки\n"
+    "/classes — заявки и участники по классам\n"
+    "/export — CSV: ссылка, текст, класс, кто\n"
+    "/stats — статистика\n"
+    "/played N — отметить заявку сыгранной\n"
+    "/del N — удалить заявку\n"
+    "/renumber — сжать номера заявок (1..N)\n"
+    "/resolve URL — что бот видит в ссылке\n"
+    "/enrich — добрать названия у старых ссылок\n"
+    "/admin — этот список"
+)
+
+
 @router.message(Command("admin"))
 @router.message(Command("ahelp"))
 async def cmd_admin_help(message: Message) -> None:
     await message.answer(
-        "<b>Админ-команды</b>\n"
-        "/list [стр.] — все заявки\n"
-        "/top [N] — самые частые заявки\n"
-        "/classes — заявки и участники по классам\n"
-        "/export — CSV: ссылка, текст, класс, кто\n"
-        "/stats — статистика\n"
-        "/played N — отметить заявку сыгранной\n"
-        "/del N — удалить заявку\n"
-        "/renumber — сжать номера заявок (1..N)\n"
-        "/resolve URL — что бот видит в ссылке\n"
-        "/enrich — добрать названия у старых ссылок\n\n"
-        "Номера заявок видны в /list и в уведомлениях."
+        "<b>👑 Админ-команды</b>\n"
+        + ADMIN_HELP_TEXT
+        + "\n\nНомера заявок видны в /list и в уведомлениях."
     )
 
 
