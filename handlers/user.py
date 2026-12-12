@@ -12,7 +12,7 @@ from aiogram.types import LinkPreviewOptions, Message
 
 import db
 from config import (
-    ADMIN_ID,
+    ADMIN_IDS,
     EVENT_NAME,
     MAX_SONGS_PER_USER,
     RATE_LIMIT_SECONDS,
@@ -59,7 +59,7 @@ async def _notify_admin(
     url: str | None,
     created_at: str,
 ) -> None:
-    if not ADMIN_ID:
+    if not ADMIN_IDS:
         return
 
     user = message.from_user
@@ -81,20 +81,23 @@ async def _notify_admin(
     if url:
         lines.append(f"🌐 {html.escape(url)}")
 
-    try:
-        await bot.send_message(
-            ADMIN_ID,
-            "\n".join(lines),
-            link_preview_options=LinkPreviewOptions(is_disabled=True),
-        )
-        # Пересылаем оригинал: текст со ссылкой и аудио остаются как есть.
-        await bot.copy_message(
-            chat_id=ADMIN_ID,
-            from_chat_id=message.chat.id,
-            message_id=message.message_id,
-        )
-    except Exception:
-        logger.exception("Не удалось отправить заявку №%s админу", song_id)
+    for admin_id in ADMIN_IDS:
+        try:
+            await bot.send_message(
+                admin_id,
+                "\n".join(lines),
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+            # Пересылаем оригинал: текст со ссылкой и аудио остаются как есть.
+            await bot.copy_message(
+                chat_id=admin_id,
+                from_chat_id=message.chat.id,
+                message_id=message.message_id,
+            )
+        except Exception:
+            logger.exception(
+                "Не удалось отправить заявку №%s админу %s", song_id, admin_id
+            )
 
 
 async def _save_song(
@@ -175,7 +178,7 @@ async def cmd_start(message: Message) -> None:
         lines.append(f"Лимит: {MAX_SONGS_PER_USER} треков с человека.")
     lines += ["", "Свои заявки — /my · помощь — /help"]
 
-    if ADMIN_ID and message.from_user and message.from_user.id == ADMIN_ID:
+    if message.from_user and message.from_user.id in ADMIN_IDS:
         lines += ["", "👑 Ты админ. Команды: /list /export /stats /played /del"]
 
     await message.answer("\n".join(lines))

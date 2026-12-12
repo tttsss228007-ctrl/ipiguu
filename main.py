@@ -7,7 +7,7 @@ from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramUnauthorizedError
 
 import db
-from config import ADMIN_ID, BOT_TOKEN, DB_PATH, EVENT_NAME
+from config import ADMIN_IDS, BOT_TOKEN, DB_PATH, EVENT_NAME
 from handlers import admin, user
 
 logging.basicConfig(
@@ -24,7 +24,7 @@ async def main() -> None:
             "локально — создай .env по примеру .env.example."
         )
 
-    if not ADMIN_ID:
+    if not ADMIN_IDS:
         logger.warning(
             "ADMIN_ID не задан: уведомления и админ-команды будут отключены."
         )

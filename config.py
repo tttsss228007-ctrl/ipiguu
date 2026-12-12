@@ -30,6 +30,17 @@ def _float_env(name: str, default: float) -> float:
         return default
 
 
+def _ids_env(name: str) -> tuple[int, ...]:
+    # ADMIN_ID допускает несколько ID через запятую или точку с запятой.
+    raw = os.getenv(name, "")
+    ids: list[int] = []
+    for part in raw.replace(";", ",").split(","):
+        part = part.strip()
+        if part.isdigit():
+            ids.append(int(part))
+    return tuple(dict.fromkeys(ids))
+
+
 # Bothost сам подставляет BOT_TOKEN; API_TOKEN/TELEGRAM_BOT_TOKEN — на всякий случай.
 BOT_TOKEN = (
     os.getenv("BOT_TOKEN")
@@ -38,7 +49,8 @@ BOT_TOKEN = (
     or ""
 ).strip()
 
-ADMIN_ID = _int_env("ADMIN_ID", 0)
+ADMIN_IDS = _ids_env("ADMIN_ID")
+ADMIN_ID = ADMIN_IDS[0] if ADMIN_IDS else 0
 
 DATA_DIR = Path(os.getenv("DATA_DIR", str(_default_data_dir()))).resolve()
 DATA_DIR.mkdir(parents=True, exist_ok=True)

@@ -18,15 +18,15 @@ from aiogram.types import (
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 import db
-from config import ADMIN_ID, PAGE_SIZE
+from config import ADMIN_IDS, PAGE_SIZE
 
 logger = logging.getLogger(__name__)
 
 router = Router(name="admin")
-# Админ-команды только в личке и только для владельца.
-router.message.filter(F.chat.type == ChatType.PRIVATE, F.from_user.id == ADMIN_ID)
+# Админ-команды только в личке и только для владельцев.
+router.message.filter(F.chat.type == ChatType.PRIVATE, F.from_user.id.in_(ADMIN_IDS))
 router.callback_query.filter(
-    F.message.chat.type == ChatType.PRIVATE, F.from_user.id == ADMIN_ID
+    F.message.chat.type == ChatType.PRIVATE, F.from_user.id.in_(ADMIN_IDS)
 )
 
 
