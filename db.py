@@ -294,8 +294,11 @@ async def set_user_class(
     *,
     full_name: str = "",
     username: str | None = None,
-) -> None:
-    """Запоминает класс человека: спрашиваем его только один раз."""
+) -> int:
+    """Запоминает класс и переносит на него все заявки человека.
+
+    Возвращает, сколько старых заявок сменило класс.
+    """
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
             """
@@ -309,7 +312,16 @@ async def set_user_class(
             """,
             (user_id, class_name, full_name, username, now_str()),
         )
+        cursor = await db.execute(
+            """
+            UPDATE songs SET class = ?
+            WHERE user_id = ? AND COALESCE(class, '') != ?
+            """,
+            (class_name, user_id, class_name),
+        )
+        moved = int(cursor.rowcount or 0)
         await db.commit()
+        return moved
 
 
 async def class_song_stats() -> list[aiosqlite.Row]:

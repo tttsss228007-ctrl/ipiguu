@@ -496,15 +496,19 @@ async def cmd_class(message: Message, command: CommandObject) -> None:
                 "Такого класса нет. Доступные: " + ", ".join(CLASSES)
             )
             return
-        await db.set_user_class(
+        moved = await db.set_user_class(
             user.id,
             value,
             full_name=_user_full_name(user),
             username=user.username,
         )
+        tail = (
+            f"Старые заявки тоже отнесены к {value}: {moved}."
+            if moved
+            else "Новые заявки пойдут с этой пометкой."
+        )
         await message.answer(
-            f"🎓 Готово! Твой класс: <b>{html.escape(value)}</b>.\n"
-            "Новые заявки пойдут с этой пометкой."
+            f"🎓 Готово! Твой класс: <b>{html.escape(value)}</b>.\n{tail}"
         )
         return
 
@@ -514,7 +518,7 @@ async def cmd_class(message: Message, command: CommandObject) -> None:
     else:
         header = "🎓 Выбери свой класс."
     await message.answer(
-        header + "\nНовые заявки пойдут с выбранной пометкой, старые не меняются.",
+        header + "\nВсе твои заявки — и старые, и новые — будут отнесены к выбранному классу.",
         reply_markup=class_keyboard(current),
     )
 
@@ -527,7 +531,7 @@ async def callback_class(callback: CallbackQuery) -> None:
         await callback.answer("Такого класса нет.", show_alert=True)
         return
 
-    await db.set_user_class(
+    moved = await db.set_user_class(
         user.id,
         value,
         full_name=_user_full_name(user),
@@ -538,7 +542,12 @@ async def callback_class(callback: CallbackQuery) -> None:
     text = (
         f"🎓 Твой класс: <b>{html.escape(value)}</b>.\n\n"
         "Присылай трек: название, ссылку или аудиофайл.\n"
-        "Поменять класс — /class"
+        + (
+            f"Старые заявки тоже отнесены к {html.escape(value)}: {moved}.\n"
+            if moved
+            else ""
+        )
+        + "Поменять класс — /class"
     )
     if isinstance(callback.message, Message):
         try:
@@ -551,7 +560,7 @@ async def callback_class(callback: CallbackQuery) -> None:
 async def cmd_help(message: Message) -> None:
     lines = [
         "<b>Как отправить заявку</b>",
-        "Гость один раз выбирает свой класс — он сохраняется за тобой.",
+        "Выбранный класс сохраняется за тобой, и все твои заявки — старые и новые — относятся к нему.",
         "Пришли в этот чат название песни, ссылку на трек или аудиофайл.",
         "Бот сохранит заявку и передаст её организатору.",
         "",
