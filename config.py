@@ -59,6 +59,21 @@ BOT_TOKEN = (
 ADMIN_IDS = _ids_env("ADMIN_ID")
 ADMIN_ID = ADMIN_IDS[0] if ADMIN_IDS else 0
 
+
+def _classes_env(name: str) -> tuple[str, ...]:
+    # Список классов через запятую. Пустое значение — список по умолчанию.
+    raw = (os.getenv(name) or "").strip() or "10а,10б,11а,11б,11в"
+    items: list[str] = []
+    for part in raw.replace(";", ",").split(","):
+        part = part.strip().lower()
+        if part and part not in items:
+            items.append(part)
+    return tuple(items)
+
+
+# Классы, которые гость выбирает при первом входе.
+CLASSES = _classes_env("CLASSES")
+
 DATA_DIR = Path(os.getenv("DATA_DIR", str(_default_data_dir()))).resolve()
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = Path(os.getenv("DB_PATH", str(DATA_DIR / "songs.db"))).resolve()

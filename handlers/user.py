@@ -8,12 +8,19 @@ import time
 
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatType
-from aiogram.filters import Command, CommandStart
-from aiogram.types import LinkPreviewOptions, Message
+from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardMarkup,
+    LinkPreviewOptions,
+    Message,
+)
+from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 import db
 from config import (
     ADMIN_IDS,
+    CLASSES,
     MAX_SONGS_PER_USER,
     RATE_LIMIT_SECONDS,
     RESOLVE_LINKS,
@@ -84,12 +91,58 @@ def split_songs(text: str) -> list[str]:
     return unique
 
 
-def _full_name(message: Message) -> str:
-    user = message.from_user
+CLASS_PREFIX = "cls:"
+
+
+def _user_full_name(user) -> str:
     if user is None:
         return "без имени"
     parts = [user.first_name or "", user.last_name or ""]
     return " ".join(part for part in parts if part).strip() or "без имени"
+
+
+def _full_name(message: Message) -> str:
+    return _user_full_name(message.from_user)
+
+
+def class_label(value: str | None) -> str:
+    return value or "без класса"
+
+
+def _normalize_class(raw: str) -> str | None:
+    value = raw.strip().lower()
+    return value if value in CLASSES else None
+
+
+def class_keyboard(current: str | None = None) -> InlineKeyboardMarkup:
+    """Кнопки выбора класса: по три в ряд, текущий отмечен галочкой."""
+    builder = InlineKeyboardBuilder()
+    for name in CLASSES:
+        text = f"✅ {name}" if name == current else name
+        builder.button(text=text, callback_data=f"{CLASS_PREFIX}{name}")
+    builder.adjust(3)
+    return builder.as_markup()
+
+
+async def _ask_class(
+    message: Message, *, header: str | None = None
+) -> None:
+    current = await db.get_user_class(message.from_user.id) if message.from_user else None
+    text = header or "Сначала выбери свой класс — потом присылай треки."
+    text += "\n\nПоменять класс потом можно командой /class."
+    await message.answer(text, reply_markup=class_keyboard(current))
+
+
+async def _require_class(message: Message) -> str | None:
+    """Класс из базы; если его нет — показываем кнопки и ничего не принимаем."""
+    user = message.from_user
+    if user is None:
+        return None
+    chosen = await db.get_user_class(user.id)
+    if chosen in CLASSES:
+        return chosen
+    await _ask_class(message)
+    return None
 
 
 def _row_title(row) -> str:
@@ -111,6 +164,7 @@ async def _notify_admin(
     url: str | None,
     created_at: str,
     resolved_title: str | None = None,
+    class_name: str | None = None,
 ) -> None:
     if not ADMIN_IDS:
         return
@@ -124,6 +178,7 @@ async def _notify_admin(
 
     lines = [
         f"🎵 <b>Новая заявка №{song_id}</b>",
+        f"🎓 Класс: <b>{html.escape(class_label(class_name))}</b>",
         f"👤 {html.escape(_full_name(message))}",
         f"🔗 {html.escape(username)} · ID <code>{user.id}</code>",
         f"📅 {html.escape(created_at)}",
@@ -180,6 +235,7 @@ async def _create_song(
     title: str | None,
     url: str | None = None,
     file_id: str | None = None,
+    class_name: str | None = None,
 ) -> tuple[int, str | None, str]:
     """Сохраняет одну заявку. Возвращает (номер, найденное название, время)."""
     user = message.from_user
@@ -201,6 +257,7 @@ async def _create_song(
         resolved_title=resolved_title,
         resolved_via=resolved_via,
         link_key=link_key,
+        class_name=class_name,
     )
     return song_id, resolved_title, created_at
 
@@ -216,6 +273,10 @@ async def _save_song(
 ) -> None:
     user = message.from_user
     if user is None:
+        return
+
+    class_name = await _require_class(message)
+    if class_name is None:
         return
 
     now = time.monotonic()
@@ -235,7 +296,12 @@ async def _save_song(
 
     _last_submission[user.id] = now
     song_id, resolved_title, created_at = await _create_song(
-        message, kind=kind, title=title, url=url, file_id=file_id
+        message,
+        kind=kind,
+        title=title,
+        url=url,
+        file_id=file_id,
+        class_name=class_name,
     )
 
     lines = [f"✅ Принято! Заявка №{song_id}."]
@@ -256,6 +322,7 @@ async def _save_song(
         url=url,
         created_at=created_at,
         resolved_title=resolved_title,
+        class_name=class_name,
     )
 
 
@@ -268,6 +335,10 @@ async def _save_batch(message: Message, bot: Bot, parts: list[str]) -> None:
     """Список песен одним сообщением — каждая часть становится заявкой."""
     user = message.from_user
     if user is None:
+        return
+
+    class_name = await _require_class(message)
+    if class_name is None:
         return
 
     now = time.monotonic()
@@ -312,6 +383,7 @@ async def _save_batch(message: Message, bot: Bot, parts: list[str]) -> None:
             resolved_title=resolved_title,
             resolved_via=resolved_via,
             link_key=link_key,
+            class_name=class_name,
         )
         songs.append({"id": song_id, "title": part, "resolved": resolved_title})
 
@@ -331,11 +403,13 @@ async def _save_batch(message: Message, bot: Bot, parts: list[str]) -> None:
         )
     lines += ["", "Свои заявки — /my"]
     await message.answer("\n".join(lines))
-    await _notify_admin_batch(bot, message=message, songs=songs)
+    await _notify_admin_batch(
+        bot, message=message, songs=songs, class_name=class_name
+    )
 
 
 async def _notify_admin_batch(
-    bot: Bot, *, message: Message, songs: list[dict]
+    bot: Bot, *, message: Message, songs: list[dict], class_name: str | None = None
 ) -> None:
     if not ADMIN_IDS or not songs:
         return
@@ -346,6 +420,7 @@ async def _notify_admin_batch(
     username = f"@{user.username}" if user.username else "без username"
     lines = [
         f"🎵 <b>Новые заявки: {len(songs)}</b>",
+        f"🎓 Класс: <b>{html.escape(class_label(class_name))}</b>",
         f"👤 {html.escape(_full_name(message))}",
         f"🔗 {html.escape(username)} · ID <code>{user.id}</code>",
         f"📅 {html.escape(db.now_str())}",
@@ -377,29 +452,106 @@ async def _notify_admin_batch(
 
 @router.message(CommandStart())
 async def cmd_start(message: Message) -> None:
-    name = html.escape(message.from_user.first_name if message.from_user else "друг")
-    lines = [
-        f"Привет, {name}!",
-        "",
+    user = message.from_user
+    name = html.escape(user.first_name if user else "друг")
+    chosen = await db.get_user_class(user.id) if user else None
+
+    lines = [f"Привет, {name}!", ""]
+    if chosen in CLASSES:
+        lines += [
+            f"🎓 Твой класс: <b>{html.escape(chosen)}</b> · поменять — /class",
+            "",
+        ]
+    else:
+        lines += ["🎓 Сначала выбери свой класс — кнопки ниже.", ""]
+
+    lines += [
         "Пришли трек: название текстом, ссылку или аудиофайл.",
         "Можно сразу списком — каждая песня с новой строки, я разобью на отдельные заявки.",
         "",
         "Свои заявки — /my · помощь — /help",
     ]
 
-    if message.from_user and message.from_user.id in ADMIN_IDS:
+    if user and user.id in ADMIN_IDS:
         lines += [
             "",
-            "👑 Ты админ. Команды: /list /top /export /stats /played /del /renumber /resolve /enrich",
+            "👑 Ты админ. Команды: /list /top /classes /export /stats /played /del /renumber /resolve /enrich",
         ]
 
-    await message.answer("\n".join(lines))
+    markup = None if chosen in CLASSES else class_keyboard(chosen)
+    await message.answer("\n".join(lines), reply_markup=markup)
+
+
+@router.message(Command("class"))
+async def cmd_class(message: Message, command: CommandObject) -> None:
+    user = message.from_user
+    if user is None:
+        return
+
+    raw = (command.args or "").strip()
+    if raw:
+        value = _normalize_class(raw)
+        if value is None:
+            await message.answer(
+                "Такого класса нет. Доступные: " + ", ".join(CLASSES)
+            )
+            return
+        await db.set_user_class(
+            user.id,
+            value,
+            full_name=_user_full_name(user),
+            username=user.username,
+        )
+        await message.answer(
+            f"🎓 Готово! Твой класс: <b>{html.escape(value)}</b>.\n"
+            "Новые заявки пойдут с этой пометкой."
+        )
+        return
+
+    current = await db.get_user_class(user.id)
+    if current in CLASSES:
+        header = f"🎓 Сейчас твой класс: <b>{html.escape(current)}</b>."
+    else:
+        header = "🎓 Выбери свой класс."
+    await message.answer(
+        header + "\nНовые заявки пойдут с выбранной пометкой, старые не меняются.",
+        reply_markup=class_keyboard(current),
+    )
+
+
+@router.callback_query(F.data.startswith(CLASS_PREFIX))
+async def callback_class(callback: CallbackQuery) -> None:
+    user = callback.from_user
+    value = _normalize_class((callback.data or "")[len(CLASS_PREFIX):])
+    if value is None:
+        await callback.answer("Такого класса нет.", show_alert=True)
+        return
+
+    await db.set_user_class(
+        user.id,
+        value,
+        full_name=_user_full_name(user),
+        username=user.username,
+    )
+    await callback.answer(f"Класс: {value}")
+
+    text = (
+        f"🎓 Твой класс: <b>{html.escape(value)}</b>.\n\n"
+        "Присылай трек: название, ссылку или аудиофайл.\n"
+        "Поменять класс — /class"
+    )
+    if isinstance(callback.message, Message):
+        try:
+            await callback.message.edit_text(text)
+        except Exception:
+            await callback.message.answer(text)
 
 
 @router.message(Command("help"))
 async def cmd_help(message: Message) -> None:
     lines = [
         "<b>Как отправить заявку</b>",
+        "Гость один раз выбирает свой класс — он сохраняется за тобой.",
         "Пришли в этот чат название песни, ссылку на трек или аудиофайл.",
         "Бот сохранит заявку и передаст её организатору.",
         "",
@@ -408,6 +560,7 @@ async def cmd_help(message: Message) -> None:
         "",
         "<b>Команды</b>",
         "/start — инструкция",
+        "/class — выбрать или поменять класс",
         "/my — мои заявки",
         "/help — эта справка",
         "",
@@ -422,19 +575,32 @@ async def cmd_my(message: Message) -> None:
     if user is None:
         return
 
+    current = await db.get_user_class(user.id)
     rows = await db.get_user_songs(user.id)
     if not rows:
+        header = (
+            f"🎓 Твой класс: <b>{html.escape(current)}</b>\n\n"
+            if current in CLASSES
+            else "🎓 Класс ещё не выбран — /class\n\n"
+        )
         await message.answer(
-            "Ты ещё не присылал заявки.\n"
+            header
+            + "Ты ещё не присылал заявки.\n"
             "Пришли название, ссылку или аудиофайл — и трек попадёт в список."
         )
         return
 
-    lines = [f"<b>Твои заявки</b> ({len(rows)}):", ""]
+    header = (
+        f"🎓 Твой класс: <b>{html.escape(current)}</b>"
+        if current in CLASSES
+        else "🎓 Класс не выбран — /class"
+    )
+    lines = [f"<b>Твои заявки</b> ({len(rows)})", header, ""]
     for row in rows:
         icon = "✅" if row["status"] == "played" else "🕓"
+        badge = f" [{html.escape(row['class'])}]" if row["class"] else ""
         title = html.escape(_row_title(row)[:120])
-        lines.append(f"{icon} <b>№{row['id']}</b> — {title}")
+        lines.append(f"{icon} <b>№{row['id']}</b>{badge} — {title}")
     lines += ["", "🕓 — ещё не сыграна · ✅ — уже сыграна"]
 
     await message.answer("\n".join(lines))
@@ -510,6 +676,9 @@ async def handle_text(message: Message, bot: Bot) -> None:
 
 @router.message()
 async def handle_other(message: Message) -> None:
+    if message.from_user and await db.get_user_class(message.from_user.id) not in CLASSES:
+        await _ask_class(message)
+        return
     await message.answer(
         "Я принимаю только название песни текстом, ссылку на трек или аудиофайл.\n"
         "Например: «Мираж — Музыка нас связала» или ссылку на YouTube."

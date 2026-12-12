@@ -21,7 +21,7 @@ from aiogram.types import (
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 import db
-from config import ADMIN_IDS, PAGE_SIZE, RESOLVE_LINKS
+from config import ADMIN_IDS, CLASSES, PAGE_SIZE, RESOLVE_LINKS
 from links import (
     GENERIC_TEXTS,
     URL_RE,
@@ -64,12 +64,13 @@ async def _render_list(
     lines = [f"<b>Заявки</b> · стр. {page}/{pages} · всего {total}", ""]
     for row in rows:
         icon = "✅" if row["status"] == "played" else "🕓"
+        badge = f"🎓 {html.escape(row['class'])} · " if row["class"] else ""
         title = html.escape(_song_text(row)[:60] or "аудиофайл")
         if row["username"]:
             who = "@" + html.escape(row["username"])
         else:
             who = html.escape(row["full_name"] or "—")
-        lines.append(f"{icon} <b>№{row['id']}</b> {title} — {who}")
+        lines.append(f"{icon} <b>№{row['id']}</b> {badge}{title} — {who}")
 
     lines += ["", "<i>/played N — сыграно · /del N — удалить</i>"]
 
@@ -93,7 +94,8 @@ async def cmd_admin_help(message: Message) -> None:
         "<b>Админ-команды</b>\n"
         "/list [стр.] — все заявки\n"
         "/top [N] — самые частые заявки\n"
-        "/export — CSV: ссылка, текст, время\n"
+        "/classes — заявки и участники по классам\n"
+        "/export — CSV: ссылка, текст, класс, кто\n"
         "/stats — статистика\n"
         "/played N — отметить заявку сыгранной\n"
         "/del N — удалить заявку\n"
@@ -189,6 +191,41 @@ async def cmd_stats(message: Message) -> None:
     )
 
 
+@router.message(Command("classes"))
+async def cmd_classes(message: Message) -> None:
+    song_stats = await db.class_song_stats()
+    chosen = await db.class_user_counts()
+    if not song_stats and not chosen:
+        await message.answer(
+            "Пока никто не выбрал класс. Сводка появится вместе с заявками."
+        )
+        return
+
+    by_class = {
+        str(row["class"] or ""): (int(row["songs"]), int(row["users"]))
+        for row in song_stats
+    }
+    order = {name: index for index, name in enumerate(CLASSES)}
+    entries = [
+        (name, *by_class.get(name, (0, 0)))
+        for name in CLASSES
+    ]
+    entries.sort(key=lambda item: (-item[1], order[item[0]]))
+
+    lines = ["<b>🎓 Заявки по классам</b>", ""]
+    for name, songs, users in entries:
+        lines.append(
+            f"<b>{html.escape(name)}</b> — {songs} заявок · {users} участников"
+        )
+    no_class = by_class.get("", (0, 0))
+    if no_class[0] or no_class[1]:
+        lines.append(
+            f"<b>без класса</b> — {no_class[0]} заявок · {no_class[1]} участников"
+        )
+    lines += ["", f"Всего выбрали класс: {sum(chosen.values())}"]
+    await message.answer("\n".join(lines))
+
+
 @router.message(Command("export"))
 async def cmd_export(message: Message) -> None:
     rows = await db.all_songs()
@@ -200,7 +237,7 @@ async def cmd_export(message: Message) -> None:
     filename = f"songs_{datetime.now():%Y%m%d_%H%M}.csv"
     await message.answer_document(
         BufferedInputFile(data, filename=filename),
-        caption=f"CSV: {len(rows)} заявок.",
+        caption=f"CSV: {len(rows)} заявок — ссылка, текст, класс, кто.",
     )
 
 
@@ -342,8 +379,17 @@ async def cmd_top(message: Message, command: CommandObject) -> None:
     await message.answer("\n".join(lines))
 
 
+def _who(row) -> str:
+    """Кто прислал заявку: имя и @username."""
+    name = (row["full_name"] or "").strip()
+    username = (row["username"] or "").strip()
+    if username:
+        return f"{name} @{username}".strip()
+    return name or "—"
+
+
 def _build_csv(rows: list) -> bytes:
-    """CSV: только ссылка, текст и время. Сначала самые частые заявки."""
+    """CSV: ссылка, текст, класс и кто. Сначала самые частые заявки."""
     sizes = _group_sizes(rows)
     ordered = sorted(
         rows,
@@ -353,9 +399,16 @@ def _build_csv(rows: list) -> bytes:
     buffer = io.StringIO()
     buffer.write("\ufeff")  # BOM, чтобы Excel корректно открыл UTF-8
     writer = csv.writer(buffer, delimiter=";")
-    writer.writerow(["Ссылка", "Текст", "Время"])
+    writer.writerow(["Ссылка", "Текст", "Класс", "Кто"])
     for row in ordered:
-        writer.writerow([row["url"] or "", _song_text(row), row["created_at"]])
+        writer.writerow(
+            [
+                row["url"] or "",
+                _song_text(row),
+                row["class"] or "",
+                _who(row),
+            ]
+        )
 
     return buffer.getvalue().encode("utf-8")
 

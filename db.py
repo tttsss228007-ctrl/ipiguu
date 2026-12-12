@@ -36,6 +36,13 @@ CREATE TABLE IF NOT EXISTS songs (
 );
 CREATE INDEX IF NOT EXISTS idx_songs_user_id ON songs(user_id);
 CREATE INDEX IF NOT EXISTS idx_songs_status ON songs(status);
+CREATE TABLE IF NOT EXISTS users (
+    user_id INTEGER PRIMARY KEY,
+    class TEXT,
+    full_name TEXT NOT NULL DEFAULT '',
+    username TEXT,
+    chosen_at TEXT NOT NULL
+);
 """
 
 # Колонки, которые появились позже: добавляем в старую базу на месте.
@@ -43,6 +50,7 @@ MIGRATIONS = (
     ("resolved_title", "TEXT"),
     ("resolved_via", "TEXT"),
     ("url_key", "TEXT"),
+    ("class", "TEXT"),
 )
 
 
@@ -94,6 +102,7 @@ async def add_song(
     resolved_title: str | None = None,
     resolved_via: str | None = None,
     link_key: str | None = None,
+    class_name: str | None = None,
 ) -> int:
     async with aiosqlite.connect(DB_PATH) as db:
         cursor = await db.execute(
@@ -101,8 +110,8 @@ async def add_song(
             INSERT INTO songs
                 (user_id, username, full_name, chat_id, message_id,
                  kind, title, url, file_id, created_at, status,
-                 resolved_title, resolved_via, url_key)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?, ?)
+                 resolved_title, resolved_via, url_key, class)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?, ?, ?)
             """,
             (
                 user_id,
@@ -118,6 +127,7 @@ async def add_song(
                 resolved_title,
                 resolved_via,
                 link_key,
+                class_name,
             ),
         )
         await db.commit()
@@ -267,6 +277,66 @@ async def set_resolved_title(song_id: int, title: str, via: str | None) -> bool:
         )
         await db.commit()
         return cursor.rowcount > 0
+
+
+async def get_user_class(user_id: int) -> str | None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(
+            "SELECT class FROM users WHERE user_id = ?", (user_id,)
+        )
+        row = await cursor.fetchone()
+        return str(row[0]) if row and row[0] else None
+
+
+async def set_user_class(
+    user_id: int,
+    class_name: str,
+    *,
+    full_name: str = "",
+    username: str | None = None,
+) -> None:
+    """Запоминает класс человека: спрашиваем его только один раз."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """
+            INSERT INTO users (user_id, class, full_name, username, chosen_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                class = excluded.class,
+                full_name = excluded.full_name,
+                username = excluded.username,
+                chosen_at = excluded.chosen_at
+            """,
+            (user_id, class_name, full_name, username, now_str()),
+        )
+        await db.commit()
+
+
+async def class_song_stats() -> list[aiosqlite.Row]:
+    """Сколько заявок и участников у каждого класса (пустой класс — '')."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute(
+            """
+            SELECT COALESCE(class, '') AS class,
+                   COUNT(*) AS songs,
+                   COUNT(DISTINCT user_id) AS users
+            FROM songs
+            GROUP BY COALESCE(class, '')
+            ORDER BY songs DESC
+            """
+        )
+        return list(await cursor.fetchall())
+
+
+async def class_user_counts() -> dict[str, int]:
+    """Сколько человек выбрали каждый класс."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(
+            "SELECT COALESCE(class, ''), COUNT(*) FROM users "
+            "GROUP BY COALESCE(class, '')"
+        )
+        return {str(row[0]): int(row[1]) for row in await cursor.fetchall()}
 
 
 async def renumber_songs() -> int:
