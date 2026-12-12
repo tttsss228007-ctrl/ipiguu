@@ -9,3 +9,4 @@ __pycache__/
 *.db-shm
 .idea/
 .vscode/
+deploy/yandex_proxy/*.zip
