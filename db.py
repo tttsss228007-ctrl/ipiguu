@@ -66,6 +66,16 @@ async def init_db() -> None:
         await db.execute(
             "CREATE INDEX IF NOT EXISTS idx_songs_url_key ON songs(url_key)"
         )
+        # Пустая база после удалений должна начинать нумерацию с 1.
+        cursor = await db.execute("SELECT COUNT(*) FROM songs")
+        row = await cursor.fetchone()
+        cursor = await db.execute(
+            "SELECT name FROM sqlite_master "
+            "WHERE type = 'table' AND name = 'sqlite_sequence'"
+        )
+        has_sequence = await cursor.fetchone()
+        if has_sequence and row and int(row[0]) == 0:
+            await db.execute("DELETE FROM sqlite_sequence WHERE name = 'songs'")
         await db.commit()
 
 
@@ -257,3 +267,45 @@ async def set_resolved_title(song_id: int, title: str, via: str | None) -> bool:
         )
         await db.commit()
         return cursor.rowcount > 0
+
+
+async def renumber_songs() -> int:
+    """Делает номера заявок плотными: 1..N, без дырок после удалений."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = await db.execute("SELECT COUNT(*) FROM songs")
+            row = await cursor.fetchone()
+            total = int(row[0]) if row else 0
+
+            if total:
+                # Сначала сдвигаем все id, чтобы не столкнуться при пересчёте.
+                await db.execute("UPDATE songs SET id = id + 1000000")
+                await db.execute(
+                    """
+                    WITH mapping AS (
+                        SELECT id AS old_id,
+                               ROW_NUMBER() OVER (ORDER BY id) AS new_id
+                        FROM songs
+                    )
+                    UPDATE songs
+                    SET id = (SELECT new_id FROM mapping WHERE mapping.old_id = songs.id)
+                    """
+                )
+
+            cursor = await db.execute(
+                "SELECT name FROM sqlite_master "
+                "WHERE type = 'table' AND name = 'sqlite_sequence'"
+            )
+            if await cursor.fetchone():
+                await db.execute("DELETE FROM sqlite_sequence WHERE name = 'songs'")
+                if total:
+                    await db.execute(
+                        "INSERT INTO sqlite_sequence (name, seq) VALUES ('songs', ?)",
+                        (total,),
+                    )
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            raise
+    return total

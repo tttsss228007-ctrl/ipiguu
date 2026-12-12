@@ -390,7 +390,7 @@ async def cmd_start(message: Message) -> None:
     if message.from_user and message.from_user.id in ADMIN_IDS:
         lines += [
             "",
-            "👑 Ты админ. Команды: /list /top /export /stats /played /del /resolve /enrich",
+            "👑 Ты админ. Команды: /list /top /export /stats /played /del /renumber /resolve /enrich",
         ]
 
     await message.answer("\n".join(lines))

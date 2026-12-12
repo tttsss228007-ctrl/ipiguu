@@ -97,6 +97,7 @@ async def cmd_admin_help(message: Message) -> None:
         "/stats — статистика\n"
         "/played N — отметить заявку сыгранной\n"
         "/del N — удалить заявку\n"
+        "/renumber — сжать номера заявок (1..N)\n"
         "/resolve URL — что бот видит в ссылке\n"
         "/enrich — добрать названия у старых ссылок\n\n"
         "Номера заявок видны в /list и в уведомлениях."
@@ -153,10 +154,26 @@ async def cmd_delete(message: Message, command: CommandObject) -> None:
     if song_id is None:
         await message.answer("Укажи номер заявки: /del 12")
         return
-    if await db.delete_song(song_id):
-        await message.answer(f"🗑 Заявка №{song_id} удалена.")
-    else:
+    if not await db.delete_song(song_id):
         await message.answer(f"Заявка №{song_id} не найдена.")
+        return
+
+    total = await db.renumber_songs()
+    if total == 0:
+        await message.answer("🗑 Удалено. Заявок не осталось.")
+    else:
+        await message.answer(
+            f"🗑 Удалено. Осталось заявок: {total} (номера 1–{total})."
+        )
+
+
+@router.message(Command("renumber"))
+async def cmd_renumber(message: Message) -> None:
+    total = await db.renumber_songs()
+    if total == 0:
+        await message.answer("Заявок нет — следующая получит №1.")
+    else:
+        await message.answer(f"🔢 Готово: заявки перенумерованы 1–{total}.")
 
 
 @router.message(Command("stats"))
