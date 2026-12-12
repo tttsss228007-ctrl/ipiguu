@@ -88,5 +88,11 @@ RESOLVE_LINKS = _bool_env("RESOLVE_LINKS", True)
 # Сколько секунд ждём ответ сайта, прежде чем сохранить заявку без названия.
 RESOLVE_TIMEOUT = _float_env("RESOLVE_TIMEOUT", 5)
 
+# Яндекс.Музыка недоступна с зарубежного IP (API отдаёт 451). Если бот стоит
+# за границей, укажите URL российской функции-прокси (см. deploy/yandex_proxy).
+YANDEX_PROXY_URL = os.getenv("YANDEX_PROXY_URL", "").strip()
+# Необязательный общий ключ, чтобы функцию не дёргали посторонние.
+YANDEX_PROXY_KEY = os.getenv("YANDEX_PROXY_KEY", "").strip()
+
 # Сколько заявок показывать на одной странице /list.
 PAGE_SIZE = 10

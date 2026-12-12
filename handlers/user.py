@@ -60,6 +60,20 @@ LIST_MARKER_RE = re.compile(r"^\s*(?:[-–—•*·]+|\d{1,3}\s*[.)\]])\s*")
 
 # user_id -> monotonic timestamp последней принятой заявки
 _last_submission: dict[int, float] = {}
+# user_id -> (song_id, время): ссылка сохранена, но название не прочиталось —
+# ждём название текстом, чтобы подписать уже существующую заявку.
+_pending_title: dict[int, tuple[int, float]] = {}
+PENDING_TITLE_SECONDS = 900
+
+
+def _take_pending_title(user_id: int) -> int | None:
+    pending = _pending_title.pop(user_id, None)
+    if pending is None:
+        return None
+    song_id, saved_at = pending
+    if time.monotonic() - saved_at > PENDING_TITLE_SECONDS:
+        return None
+    return song_id
 
 
 def split_songs(text: str) -> list[str]:
@@ -328,9 +342,17 @@ async def _save_song(
 
     _last_submission[user.id] = now
     lines = [f"✅ Принято! Заявка №{song_id}."]
+    bare_link = bool(url) and not meaningful_text(title or "")
     # Если человек прислал только ссылку — показываем, что за трек.
-    if resolved_title and not meaningful_text(title or ""):
+    if resolved_title and bare_link:
         lines.append(f"🎵 {html.escape(resolved_title)}")
+    if bare_link and not resolved_title:
+        _pending_title[user.id] = (song_id, now)
+        lines += [
+            "",
+            "⚠️ Название не прочитал. Пришли его текстом следующим сообщением — "
+            "подпишу эту же заявку.",
+        ]
     lines += [
         "Хочешь добавить ещё — просто пришли следующий трек.",
         "Свои заявки можно посмотреть командой /my",
@@ -460,6 +482,12 @@ async def _save_batch(message: Message, bot: Bot, parts: list[str]) -> None:
     if skipped:
         lines += ["", f"⏭ Пропустил дубли ({len(skipped)}):"]
         lines += _duplicate_lines(skipped)
+    if any(song["url"] and not song["resolved"] for song in songs):
+        lines += [
+            "",
+            "⚠️ У некоторых ссылок название не прочиталось — пришли его текстом, "
+            "я добавлю к заявке.",
+        ]
     if len(allowed) < len(parts):
         lines.append(
             f"⚠️ Ещё {len(parts) - len(allowed)} не взял: лимит {MAX_SONGS_PER_USER} заявок."
@@ -731,6 +759,17 @@ async def handle_text(message: Message, bot: Bot) -> None:
             f"Слишком длинное сообщение. Максимум {MAX_BATCH_TEXT} символов."
         )
         return
+
+    user = message.from_user
+    if user is not None:
+        pending_id = _take_pending_title(user.id)
+        if pending_id is not None and not URL_RE.search(text):
+            title = re.sub(r"\s+", " ", text).strip()
+            if meaningful_text(title) and await db.set_song_title(pending_id, title):
+                await message.answer(
+                    f"✅ Подписал заявку №{pending_id}: «{html.escape(title)}»."
+                )
+                return
 
     parts = split_songs(text)
     if len(parts) > 1:

@@ -12,11 +12,17 @@ import ipaddress
 import json
 import logging
 import re
+import time
 from urllib.parse import urlparse
 
 import aiohttp
 
-from config import RESOLVE_LINKS, RESOLVE_TIMEOUT
+from config import (
+    RESOLVE_LINKS,
+    RESOLVE_TIMEOUT,
+    YANDEX_PROXY_KEY,
+    YANDEX_PROXY_URL,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -108,7 +114,9 @@ SOUNDCLOUD_RE = re.compile(
     r"soundcloud\.com/[^/?#]+/[^/?#]+", re.IGNORECASE
 )
 
-_CACHE: dict[str, tuple[str, str] | None] = {}
+_CACHE: dict[str, tuple[float, tuple[str, str] | None]] = {}
+# Неудачу помним недолго: после починки прокси ссылку можно проверить снова.
+CACHE_FAIL_TTL = 600
 
 # Заголовки страниц-заглушек и самих сайтов — не названия треков.
 JUNK_TITLES = {
@@ -126,6 +134,16 @@ JUNK_TITLES = {
     "ошибка",
     "before you continue to youtube",
 }
+
+# Фразы из заглушек геоблокировки: под ними настоящего названия нет.
+JUNK_CONTAINS = (
+    "собираем музыку для вас",
+    "we collect music for you",
+    "selecting music and podcasts",
+    "not available in your region",
+    "недоступна в вашем регионе",
+    "недоступно в вашем регионе",
+)
 
 
 def url_key(url: str) -> str:
@@ -272,9 +290,16 @@ async def _read_body(response: aiohttp.ClientResponse, limit: int) -> bytes:
 
 
 async def _get_json(
-    session: aiohttp.ClientSession, url: str, params: dict | None = None
+    session: aiohttp.ClientSession,
+    url: str,
+    params: dict | None = None,
+    timeout: float | None = None,
 ):
-    async with session.get(url, params=params) as response:
+    options: dict = {"params": params}
+    if timeout is not None:
+        # Холодный старт облачной функции дольше обычного сайта.
+        options["timeout"] = aiohttp.ClientTimeout(total=timeout)
+    async with session.get(url, **options) as response:
         if response.status != 200:
             return None
         raw = await _read_body(response, MAX_RESPONSE_BYTES)
@@ -368,7 +393,13 @@ def _is_junk_title(title: str) -> bool:
     low = (title or "").strip().lower()
     if not low or low in JUNK_TITLES:
         return True
-    return low.startswith("яндекс музыка") or low.startswith("yandex music")
+    if low.startswith("яндекс музыка") or low.startswith("yandex music"):
+        return True
+    # «122757592» — это ID из заглушки, а не название песни. Короткие числа
+    # вроде «505» или «911» — нормальные названия, их не трогаем.
+    if re.fullmatch(r"\d{6,}", low):
+        return True
+    return any(phrase in low for phrase in JUNK_CONTAINS)
 
 
 def _yandex_page_title(page: str) -> str | None:
@@ -528,14 +559,57 @@ async def _deezer(session: aiohttp.ClientSession, track_id: str) -> str | None:
     return track or artist or None
 
 
+async def _yandex_proxy(
+    session: aiohttp.ClientSession, track_id: str
+) -> str | None:
+    """Название через российскую функцию-прокси (Yandex Cloud Functions).
+
+    Нужна, когда бот стоит за границей: api.music.yandex.net отдаёт 451.
+    """
+    if not YANDEX_PROXY_URL:
+        return None
+    params = {"id": track_id}
+    if YANDEX_PROXY_KEY:
+        params["key"] = YANDEX_PROXY_KEY
+    try:
+        data = await _get_json(
+            session,
+            YANDEX_PROXY_URL,
+            params,
+            timeout=max(RESOLVE_TIMEOUT, 8.0),
+        )
+    except (aiohttp.ClientError, TimeoutError) as error:
+        # Прокси недоступен — пробуем API и страницу, а не роняем разбор.
+        logger.info("Прокси Яндекс.Музыки не ответил: %s", error)
+        return None
+    if not isinstance(data, dict):
+        return None
+
+    title = clean_title(str(data.get("title") or ""))
+    artists = [
+        clean_title(str(artist))
+        for artist in data.get("artists") or []
+        if isinstance(artist, str)
+    ]
+    artists = [artist for artist in artists if artist]
+    if title and _is_junk_title(title):
+        return None
+    if title and artists:
+        return clean_title(f"{', '.join(artists)} — {title}")
+    return title or None
+
+
 async def _yandex(
     session: aiohttp.ClientSession, track_id: str, url: str
 ) -> str | None:
-    """Яндекс.Музыка: открытый API, иначе OG-теги страницы трека.
+    """Яндекс.Музыка: прокси, открытый API, иначе OG-теги страницы трека.
 
-    Из Европы api.music.yandex.net отдаёт 451 (геоблокировка), поэтому есть
-    фолбэк через прокси Google Translate: обычная страница снаружи доступна.
+    Из Европы api.music.yandex.net отдаёт 451 (геоблокировка), поэтому сначала
+    спрашиваем российскую функцию, если она настроена.
     """
+    if (title := await _yandex_proxy(session, track_id)):
+        return title
+
     data = await _get_json(
         session, f"https://api.music.yandex.net/tracks/{track_id}"
     )
@@ -599,9 +673,13 @@ async def _resolve(session: aiohttp.ClientSession, url: str) -> tuple[str, str] 
     if match and (title := await _yandex(session, match.group(1), url)):
         return title, "yandex"
 
-    # Яндекс.Музыка с российского домена часто недоступна с зарубежного IP.
-    # YouTube/Spotify сюда не пускаем: их страницы отдают заглушки, а не трек.
-    if not (YOUTUBE_RE.search(url) or SPOTIFY_RE.search(url)):
+    # YouTube/Spotify/Яндекс сюда не пускаем: их страницы отдают заглушки,
+    # а не название трека.
+    if not (
+        YOUTUBE_RE.search(url)
+        or SPOTIFY_RE.search(url)
+        or YANDEX_RE.search(url)
+    ):
         page_url = re.sub(r"//music\.yandex\.\w+", "//music.yandex.com", url)
         if (title := await _bare_og(session, page_url)):
             return title, "page"
@@ -616,8 +694,12 @@ async def resolve_title(url: str) -> tuple[str, str] | None:
 
     value = (url or "").strip()
     key = url_key(value)
-    if key in _CACHE:
-        return _CACHE[key]
+    cached = _CACHE.get(key)
+    if cached is not None:
+        stored_at, stored = cached
+        # Найденное название не устаревает, а неудачу пробуем снова через TTL.
+        if stored is not None or time.monotonic() - stored_at < CACHE_FAIL_TTL:
+            return stored
 
     result: tuple[str, str] | None = None
     if _is_safe_url(value):
@@ -631,5 +713,5 @@ async def resolve_title(url: str) -> tuple[str, str] | None:
 
     if len(_CACHE) >= CACHE_LIMIT:
         _CACHE.clear()
-    _CACHE[key] = result
+    _CACHE[key] = (time.monotonic(), result)
     return result

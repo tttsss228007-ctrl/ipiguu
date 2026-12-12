@@ -279,6 +279,16 @@ async def set_resolved_title(song_id: int, title: str, via: str | None) -> bool:
         return cursor.rowcount > 0
 
 
+async def set_song_title(song_id: int, title: str) -> bool:
+    """Человек прислал название текстом — подписываем уже сохранённую ссылку."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(
+            "UPDATE songs SET title = ? WHERE id = ?", (title, song_id)
+        )
+        await db.commit()
+        return cursor.rowcount > 0
+
+
 async def get_user_class(user_id: int) -> str | None:
     async with aiosqlite.connect(DB_PATH) as db:
         cursor = await db.execute(

@@ -448,9 +448,16 @@ async def cmd_resolve(message: Message, command: CommandObject) -> None:
         return
 
     await message.answer("🔎 Смотрю ссылку…")
-    found = await resolve_title(match.group(0).rstrip(".,;:!?)»\"'"))
+    url = match.group(0).rstrip(".,;:!?)»\"'")
+    found = await resolve_title(url)
     if not found:
-        await message.answer("Не получилось вытащить название — заявка сохранится как есть.")
+        hint = ""
+        if "music.yandex." in url.lower():
+            hint = (
+                "\n\nЯндекс.Музыка с зарубежного сервера отдаёт заглушку. "
+                "Нужен российский прокси (YANDEX_PROXY_URL)."
+            )
+        await message.answer("Не получилось вытащить название." + hint)
         return
     title, source = found
     await message.answer(
