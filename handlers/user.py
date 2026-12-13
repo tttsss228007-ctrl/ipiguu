@@ -28,6 +28,7 @@ from config import (
 from dedupe import find_duplicate, row_text, song_aliases
 from handlers.admin import ADMIN_HELP_TEXT
 from links import (
+    MAX_TITLE_LENGTH,
     clean_file_name,
     clean_title,
     meaningful_text,
@@ -63,17 +64,42 @@ _last_submission: dict[int, float] = {}
 # user_id -> (song_id, время): ссылка сохранена, но название не прочиталось —
 # ждём название текстом, чтобы подписать уже существующую заявку.
 _pending_title: dict[int, tuple[int, float]] = {}
+_pending_choice: dict[int, tuple[int, str, float, Message]] = {}
 PENDING_TITLE_SECONDS = 900
+PENDING_SIGN = "pt:sign"
+PENDING_NEW = "pt:new"
+_user_locks: dict[int, asyncio.Lock] = {}
 
 
-def _take_pending_title(user_id: int) -> int | None:
-    pending = _pending_title.pop(user_id, None)
+def _peek_pending_title(user_id: int) -> int | None:
+    pending = _pending_title.get(user_id)
     if pending is None:
         return None
     song_id, saved_at = pending
     if time.monotonic() - saved_at > PENDING_TITLE_SECONDS:
+        _pending_title.pop(user_id, None)
         return None
     return song_id
+
+
+def _clear_pending_title(user_id: int) -> None:
+    _pending_title.pop(user_id, None)
+
+
+def _lock_for(user_id: int) -> asyncio.Lock:
+    lock = _user_locks.get(user_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _user_locks[user_id] = lock
+    return lock
+
+
+def pending_keyboard(song_id: int) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.button(text=f"✍️ Подписать №{song_id}", callback_data=PENDING_SIGN)
+    builder.button(text="➕ Это новая заявка", callback_data=PENDING_NEW)
+    builder.adjust(1)
+    return builder.as_markup()
 
 
 def split_songs(text: str) -> list[str]:
@@ -299,6 +325,7 @@ async def _save_song(
     title: str | None,
     url: str | None = None,
     file_id: str | None = None,
+    ignore_rate_limit: bool = False,
 ) -> None:
     user = message.from_user
     if user is None:
@@ -308,29 +335,38 @@ async def _save_song(
     if class_name is None:
         return
 
-    now = time.monotonic()
-    last = _last_submission.get(user.id)
-    if last is not None and now - last < RATE_LIMIT_SECONDS:
-        await message.answer("Слишком быстро 🙂 Подожди пару секунд и пришли ещё раз.")
-        return
-
-    if MAX_SONGS_PER_USER > 0:
-        sent = await db.count_user_songs(user.id)
-        if sent >= MAX_SONGS_PER_USER:
+    async with _lock_for(user.id):
+        now = time.monotonic()
+        last = _last_submission.get(user.id)
+        if (
+            not ignore_rate_limit
+            and last is not None
+            and now - last < RATE_LIMIT_SECONDS
+        ):
             await message.answer(
-                f"Ты уже отправил максимум заявок ({MAX_SONGS_PER_USER}). "
-                "Если нужно поменять — напиши организатору."
+                "Слишком быстро 🙂 Подожди пару секунд и пришли ещё раз."
             )
             return
 
-    song_id, resolved_title, created_at, duplicate = await _create_song(
-        message,
-        kind=kind,
-        title=title,
-        url=url,
-        file_id=file_id,
-        class_name=class_name,
-    )
+        if MAX_SONGS_PER_USER > 0:
+            sent = await db.count_user_songs(user.id)
+            if sent >= MAX_SONGS_PER_USER:
+                await message.answer(
+                    f"Ты уже отправил максимум заявок ({MAX_SONGS_PER_USER}). "
+                    "Если нужно поменять — напиши организатору."
+                )
+                return
+
+        song_id, resolved_title, created_at, duplicate = await _create_song(
+            message,
+            kind=kind,
+            title=title,
+            url=url,
+            file_id=file_id,
+            class_name=class_name,
+        )
+        if song_id is not None:
+            _last_submission[user.id] = now
 
     if song_id is None and duplicate is not None:
         label = row_text(duplicate)[:120] or "этот трек"
@@ -340,18 +376,17 @@ async def _save_song(
         )
         return
 
-    _last_submission[user.id] = now
     lines = [f"✅ Принято! Заявка №{song_id}."]
     bare_link = bool(url) and not meaningful_text(title or "")
     # Если человек прислал только ссылку — показываем, что за трек.
     if resolved_title and bare_link:
         lines.append(f"🎵 {html.escape(resolved_title)}")
     if bare_link and not resolved_title:
-        _pending_title[user.id] = (song_id, now)
+        _pending_title[user.id] = (song_id, time.monotonic())
         lines += [
             "",
-            "⚠️ Название не прочитал. Пришли его текстом следующим сообщением — "
-            "подпишу эту же заявку.",
+            f"⚠️ Название не прочитал. Пришли его текстом — предложу подписать "
+            f"заявку №{song_id} или добавить новую.",
         ]
     lines += [
         "Хочешь добавить ещё — просто пришли следующий трек.",
@@ -396,70 +431,73 @@ async def _save_batch(message: Message, bot: Bot, parts: list[str]) -> None:
     if class_name is None:
         return
 
-    now = time.monotonic()
-    last = _last_submission.get(user.id)
-    if last is not None and now - last < RATE_LIMIT_SECONDS:
-        await message.answer("Слишком быстро 🙂 Подожди пару секунд и пришли ещё раз.")
-        return
-
-    allowed = parts
-    if MAX_SONGS_PER_USER > 0:
-        sent = await db.count_user_songs(user.id)
-        remaining = MAX_SONGS_PER_USER - sent
-        if remaining <= 0:
+    async with _lock_for(user.id):
+        now = time.monotonic()
+        last = _last_submission.get(user.id)
+        if last is not None and now - last < RATE_LIMIT_SECONDS:
             await message.answer(
-                f"Ты уже отправил максимум заявок ({MAX_SONGS_PER_USER}). "
-                "Если нужно поменять — напиши организатору."
+                "Слишком быстро 🙂 Подожди пару секунд и пришли ещё раз."
             )
             return
-        allowed = parts[:remaining]
 
-    _last_submission[user.id] = now
+        allowed = parts
+        if MAX_SONGS_PER_USER > 0:
+            sent = await db.count_user_songs(user.id)
+            remaining = MAX_SONGS_PER_USER - sent
+            if remaining <= 0:
+                await message.answer(
+                    f"Ты уже отправил максимум заявок ({MAX_SONGS_PER_USER}). "
+                    "Если нужно поменять — напиши организатору."
+                )
+                return
+            allowed = parts[:remaining]
 
-    # Ссылки разбираем параллельно, чтобы длинный список не ждал по таймауту.
-    urls = [_part_url(part) for part in allowed]
-    resolved = await asyncio.gather(*(_resolve_link(url) for url in urls))
+        _last_submission[user.id] = now
 
-    existing = await db.get_user_songs(user.id, limit=1000)
-    songs: list[dict] = []
-    skipped: list[tuple[str, object]] = []
-    for part, url, (resolved_title, resolved_via, link_key) in zip(
-        allowed, urls, resolved
-    ):
-        aliases = song_aliases(
-            title=part, resolved_title=resolved_title, url=url
-        )
-        duplicate = find_duplicate(existing + songs, aliases)
-        if duplicate is not None:
-            skipped.append((part, duplicate))
-            continue
+        # Ссылки разбираем параллельно, чтобы длинный список не ждал по таймауту.
+        urls = [_part_url(part) for part in allowed]
+        resolved = await asyncio.gather(*(_resolve_link(url) for url in urls))
 
-        song_id = await db.add_song(
-            user_id=user.id,
-            username=user.username,
-            full_name=_full_name(message),
-            chat_id=message.chat.id,
-            message_id=message.message_id,
-            kind="link" if url else "text",
-            title=part,
-            url=url,
-            file_id=None,
-            created_at=db.now_str(),
-            resolved_title=resolved_title,
-            resolved_via=resolved_via,
-            link_key=link_key,
-            class_name=class_name,
-        )
-        songs.append(
-            {
-                "id": song_id,
-                "title": part,
-                "resolved": resolved_title,
-                "resolved_title": resolved_title,
-                "url": url,
-                "file_id": None,
-            }
-        )
+        existing = await db.get_user_songs(user.id, limit=1000)
+        songs: list[dict] = []
+        skipped: list[tuple[str, object]] = []
+        for part, url, (resolved_title, resolved_via, link_key) in zip(
+            allowed, urls, resolved
+        ):
+            aliases = song_aliases(
+                title=part, resolved_title=resolved_title, url=url
+            )
+            duplicate = find_duplicate(existing + songs, aliases)
+            if duplicate is not None:
+                skipped.append((part, duplicate))
+                continue
+
+            song_id = await db.add_song(
+                user_id=user.id,
+                username=user.username,
+                full_name=_full_name(message),
+                chat_id=message.chat.id,
+                message_id=message.message_id,
+                kind="link" if url else "text",
+                title=part,
+                url=url,
+                file_id=None,
+                created_at=db.now_str(),
+                resolved_title=resolved_title,
+                resolved_via=resolved_via,
+                link_key=link_key,
+                class_name=class_name,
+            )
+            songs.append(
+                {
+                    "id": song_id,
+                    "title": part,
+                    "resolved": resolved_title,
+                    "resolved_title": resolved_title,
+                    "url": url,
+                    "file_id": None,
+                }
+            )
 
     if not songs:
         lines = [
@@ -482,11 +520,18 @@ async def _save_batch(message: Message, bot: Bot, parts: list[str]) -> None:
     if skipped:
         lines += ["", f"⏭ Пропустил дубли ({len(skipped)}):"]
         lines += _duplicate_lines(skipped)
-    if any(song["url"] and not song["resolved"] for song in songs):
+    unresolved = [
+        song for song in songs if song["url"] and not song["resolved"]
+    ]
+    if unresolved:
+        first = unresolved[0]
+        _pending_title[user.id] = (first["id"], time.monotonic())
+        numbers = ", ".join(f"№{song['id']}" for song in unresolved)
+        noun = "заявки" if len(unresolved) == 1 else "заявок"
         lines += [
             "",
-            "⚠️ У некоторых ссылок название не прочиталось — пришли его текстом, "
-            "я добавлю к заявке.",
+            f"⚠️ Не прочитал название у {noun}: {numbers}. Пришли название "
+            f"для №{first['id']} — предложу подписать её или добавить новую.",
         ]
     if len(allowed) < len(parts):
         lines.append(
@@ -541,6 +586,15 @@ async def _notify_admin_batch(
             )
 
 
+def _admin_command_list() -> str:
+    commands: list[str] = []
+    for line in ADMIN_HELP_TEXT.splitlines():
+        command = line.split(" ", 1)[0].strip()
+        if command.startswith("/") and command not in commands:
+            commands.append(command)
+    return " ".join(commands)
+
+
 @router.message(CommandStart())
 async def cmd_start(message: Message) -> None:
     user = message.from_user
@@ -566,7 +620,8 @@ async def cmd_start(message: Message) -> None:
     if user and user.id in ADMIN_IDS:
         lines += [
             "",
-            "👑 Ты админ. Команды: /list /top /classes /export /stats /played /del /renumber /resolve /enrich",
+            f"👑 Ты админ. Команды: {_admin_command_list()}",
+            "Подробнее — /admin",
         ]
 
     markup = None if chosen in CLASSES else class_keyboard(chosen)
@@ -749,6 +804,44 @@ async def handle_document(message: Message, bot: Bot) -> None:
     await _save_song(message, bot, kind="audio", title=title, file_id=document.file_id)
 
 
+async def _process_text(
+    message: Message,
+    bot: Bot,
+    text: str,
+    *,
+    ignore_rate_limit: bool = False,
+) -> None:
+    parts = split_songs(text)
+    if len(parts) > 1:
+        await _save_batch(message, bot, parts)
+        return
+
+    if not parts:
+        if len(text) > MAX_TEXT_LENGTH:
+            await message.answer(
+                f"Слишком длинное сообщение. Максимум {MAX_TEXT_LENGTH} символов."
+            )
+        else:
+            await message.answer(
+                "Не понял заявку 🤔 Пришли название песни, ссылку на трек "
+                "или аудиофайл.\nНапример: «Мираж — Музыка нас связала»."
+            )
+        return
+
+    part = parts[0]
+    match = URL_RE.search(part)
+    url = match.group(0).rstrip(".,;:!?)»\"'") if match else None
+    kind = "link" if url else "text"
+    await _save_song(
+        message,
+        bot,
+        kind=kind,
+        title=part,
+        url=url,
+        ignore_rate_limit=ignore_rate_limit,
+    )
+
+
 @router.message(F.text)
 async def handle_text(message: Message, bot: Bot) -> None:
     text = (message.text or "").strip()
@@ -761,31 +854,69 @@ async def handle_text(message: Message, bot: Bot) -> None:
         return
 
     user = message.from_user
-    if user is not None:
-        pending_id = _take_pending_title(user.id)
-        if pending_id is not None and not URL_RE.search(text):
-            title = re.sub(r"\s+", " ", text).strip()
-            if meaningful_text(title) and await db.set_song_title(pending_id, title):
+    if (
+        user is not None
+        and not URL_RE.search(text)
+        and len(split_songs(text)) == 1
+    ):
+        pending_id = _peek_pending_title(user.id)
+        if pending_id is not None:
+            title = re.sub(r"\s+", " ", text).strip()[:MAX_TITLE_LENGTH]
+            if meaningful_text(title):
+                _pending_choice[user.id] = (
+                    pending_id,
+                    title,
+                    time.monotonic(),
+                    message,
+                )
                 await message.answer(
-                    f"✅ Подписал заявку №{pending_id}: «{html.escape(title)}»."
+                    f"Похоже, это название для заявки №{pending_id}. "
+                    "Подписать её или добавить как новую заявку?",
+                    reply_markup=pending_keyboard(pending_id),
                 )
                 return
 
-    parts = split_songs(text)
-    if len(parts) > 1:
-        await _save_batch(message, bot, parts)
+    await _process_text(message, bot, text)
+
+
+@router.callback_query(F.data == PENDING_SIGN)
+@router.callback_query(F.data == PENDING_NEW)
+async def callback_pending(callback: CallbackQuery, bot: Bot) -> None:
+    user = callback.from_user
+    choice = _pending_choice.pop(user.id, None)
+    if choice is None:
+        await callback.answer("Уже неактуально", show_alert=True)
         return
 
-    if len(text) > MAX_TEXT_LENGTH:
-        await message.answer(
-            f"Слишком длинное сообщение. Максимум {MAX_TEXT_LENGTH} символов."
-        )
+    song_id, title, saved_at, source = choice
+    if time.monotonic() - saved_at > PENDING_TITLE_SECONDS:
+        _clear_pending_title(user.id)
+        await callback.answer("Уже неактуально", show_alert=True)
         return
 
-    match = URL_RE.search(text)
-    url = match.group(0).rstrip(".,;:!?)»\"'") if match else None
-    kind = "link" if url else "text"
-    await _save_song(message, bot, kind=kind, title=text, url=url)
+    if callback.data == PENDING_SIGN:
+        _clear_pending_title(user.id)
+        if await db.set_song_title(song_id, title):
+            text = f"✅ Подписал заявку №{song_id}: «{html.escape(title)}»."
+            await callback.answer("Подписано")
+        else:
+            text = f"Заявка №{song_id} уже удалена."
+            await callback.answer("Заявки нет", show_alert=True)
+        if isinstance(callback.message, Message):
+            try:
+                await callback.message.edit_text(text)
+            except Exception:
+                pass
+        return
+
+    _clear_pending_title(user.id)
+    await callback.answer("Добавляю")
+    if isinstance(callback.message, Message):
+        try:
+            await callback.message.edit_text("➕ Добавляю как новую заявку.")
+        except Exception:
+            pass
+    await _process_text(source, bot, title, ignore_rate_limit=True)
 
 
 @router.message()

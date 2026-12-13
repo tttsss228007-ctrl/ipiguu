@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from contextlib import asynccontextmanager
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -32,7 +33,8 @@ CREATE TABLE IF NOT EXISTS songs (
     status TEXT NOT NULL DEFAULT 'new',
     resolved_title TEXT,
     resolved_via TEXT,
-    url_key TEXT
+    url_key TEXT,
+    enrich_failed_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_songs_user_id ON songs(user_id);
 CREATE INDEX IF NOT EXISTS idx_songs_status ON songs(status);
@@ -51,7 +53,19 @@ MIGRATIONS = (
     ("resolved_via", "TEXT"),
     ("url_key", "TEXT"),
     ("class", "TEXT"),
+    ("enrich_failed_at", "TEXT"),
 )
+
+
+@asynccontextmanager
+async def _connect():
+    connection = await aiosqlite.connect(DB_PATH, timeout=5)
+    try:
+        await connection.execute("PRAGMA busy_timeout=5000")
+        await connection.execute("PRAGMA journal_mode=WAL")
+        yield connection
+    finally:
+        await connection.close()
 
 
 def now_str() -> str:
@@ -68,7 +82,7 @@ async def _migrate(db: aiosqlite.Connection) -> None:
 
 
 async def init_db() -> None:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         await db.executescript(SCHEMA)
         await _migrate(db)
         await db.execute(
@@ -104,7 +118,7 @@ async def add_song(
     link_key: str | None = None,
     class_name: str | None = None,
 ) -> int:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         cursor = await db.execute(
             """
             INSERT INTO songs
@@ -135,7 +149,7 @@ async def add_song(
 
 
 async def count_user_songs(user_id: int) -> int:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         cursor = await db.execute(
             "SELECT COUNT(*) FROM songs WHERE user_id = ?", (user_id,)
         )
@@ -144,7 +158,7 @@ async def count_user_songs(user_id: int) -> int:
 
 
 async def get_user_songs(user_id: int, limit: int = 100) -> list[aiosqlite.Row]:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         db.row_factory = aiosqlite.Row
         cursor = await db.execute(
             "SELECT * FROM songs WHERE user_id = ? ORDER BY id ASC LIMIT ?",
@@ -154,14 +168,14 @@ async def get_user_songs(user_id: int, limit: int = 100) -> list[aiosqlite.Row]:
 
 
 async def count_songs() -> int:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         cursor = await db.execute("SELECT COUNT(*) FROM songs")
         row = await cursor.fetchone()
         return int(row[0]) if row else 0
 
 
 async def list_songs(offset: int, limit: int) -> list[aiosqlite.Row]:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         db.row_factory = aiosqlite.Row
         cursor = await db.execute(
             "SELECT * FROM songs ORDER BY id ASC LIMIT ? OFFSET ?",
@@ -171,14 +185,14 @@ async def list_songs(offset: int, limit: int) -> list[aiosqlite.Row]:
 
 
 async def get_song(song_id: int) -> aiosqlite.Row | None:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         db.row_factory = aiosqlite.Row
         cursor = await db.execute("SELECT * FROM songs WHERE id = ?", (song_id,))
         return await cursor.fetchone()
 
 
 async def set_status(song_id: int, status: str) -> bool:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         cursor = await db.execute(
             "UPDATE songs SET status = ? WHERE id = ?", (status, song_id)
         )
@@ -187,7 +201,7 @@ async def set_status(song_id: int, status: str) -> bool:
 
 
 async def delete_song(song_id: int) -> bool:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         cursor = await db.execute("DELETE FROM songs WHERE id = ?", (song_id,))
         await db.commit()
         return cursor.rowcount > 0
@@ -195,7 +209,7 @@ async def delete_song(song_id: int) -> bool:
 
 async def stats() -> dict[str, int]:
     today = datetime.now(_TZ).strftime("%Y-%m-%d") + " 00:00:00"
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         total = (await (await db.execute("SELECT COUNT(*) FROM songs")).fetchone())[0]
         users = (
             await (
@@ -224,7 +238,7 @@ async def stats() -> dict[str, int]:
 
 
 async def all_songs() -> list[aiosqlite.Row]:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         db.row_factory = aiosqlite.Row
         cursor = await db.execute("SELECT * FROM songs ORDER BY id ASC")
         return list(await cursor.fetchall())
@@ -232,7 +246,7 @@ async def all_songs() -> list[aiosqlite.Row]:
 
 async def find_title_by_url_key(link_key: str) -> str | None:
     """Если этот трек уже разбирали — берём название из базы, без сети."""
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         cursor = await db.execute(
             """
             SELECT resolved_title FROM songs
@@ -249,12 +263,13 @@ def _missing_titles_query(force: bool) -> str:
     query = "SELECT * FROM songs WHERE url IS NOT NULL AND url != ''"
     if not force:
         query += " AND (resolved_title IS NULL OR resolved_title = '')"
+        query += " AND enrich_failed_at IS NULL"
     return query + " ORDER BY id ASC"
 
 
 async def songs_missing_titles(force: bool = False) -> list[aiosqlite.Row]:
     """Заявки-ссылки, у которых ещё нет названия трека."""
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         db.row_factory = aiosqlite.Row
         cursor = await db.execute(_missing_titles_query(force))
         return list(await cursor.fetchall())
@@ -263,25 +278,38 @@ async def songs_missing_titles(force: bool = False) -> list[aiosqlite.Row]:
 async def count_songs_missing_titles(force: bool = False) -> int:
     query = _missing_titles_query(force)
     query = "SELECT COUNT(*) FROM (" + query + ")"
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         cursor = await db.execute(query)
         row = await cursor.fetchone()
         return int(row[0]) if row else 0
 
 
 async def set_resolved_title(song_id: int, title: str, via: str | None) -> bool:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         cursor = await db.execute(
-            "UPDATE songs SET resolved_title = ?, resolved_via = ? WHERE id = ?",
+            """
+            UPDATE songs
+            SET resolved_title = ?, resolved_via = ?, enrich_failed_at = NULL
+            WHERE id = ?
+            """,
             (title, via, song_id),
         )
         await db.commit()
         return cursor.rowcount > 0
 
 
+async def mark_enrich_failed(song_id: int) -> None:
+    async with _connect() as db:
+        await db.execute(
+            "UPDATE songs SET enrich_failed_at = ? WHERE id = ?",
+            (now_str(), song_id),
+        )
+        await db.commit()
+
+
 async def set_song_title(song_id: int, title: str) -> bool:
     """Человек прислал название текстом — подписываем уже сохранённую ссылку."""
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         cursor = await db.execute(
             "UPDATE songs SET title = ? WHERE id = ?", (title, song_id)
         )
@@ -290,7 +318,7 @@ async def set_song_title(song_id: int, title: str) -> bool:
 
 
 async def get_user_class(user_id: int) -> str | None:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         cursor = await db.execute(
             "SELECT class FROM users WHERE user_id = ?", (user_id,)
         )
@@ -309,7 +337,7 @@ async def set_user_class(
 
     Возвращает, сколько старых заявок сменило класс.
     """
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         await db.execute(
             """
             INSERT INTO users (user_id, class, full_name, username, chosen_at)
@@ -336,7 +364,7 @@ async def set_user_class(
 
 async def class_song_stats() -> list[aiosqlite.Row]:
     """Сколько заявок и участников у каждого класса (пустой класс — '')."""
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         db.row_factory = aiosqlite.Row
         cursor = await db.execute(
             """
@@ -353,7 +381,7 @@ async def class_song_stats() -> list[aiosqlite.Row]:
 
 async def class_user_counts() -> dict[str, int]:
     """Сколько человек выбрали каждый класс."""
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         cursor = await db.execute(
             "SELECT COALESCE(class, ''), COUNT(*) FROM users "
             "GROUP BY COALESCE(class, '')"
@@ -363,7 +391,7 @@ async def class_user_counts() -> dict[str, int]:
 
 async def renumber_songs() -> int:
     """Делает номера заявок плотными: 1..N, без дырок после удалений."""
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         await db.execute("BEGIN IMMEDIATE")
         try:
             cursor = await db.execute("SELECT COUNT(*) FROM songs")

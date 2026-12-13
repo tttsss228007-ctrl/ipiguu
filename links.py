@@ -7,13 +7,15 @@ Spotify, iTunes Lookup у Apple Music, открытый API Deezer и Яндек
 
 from __future__ import annotations
 
+import asyncio
 import html as html_lib
 import ipaddress
 import json
 import logging
 import re
+import socket
 import time
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import aiohttp
 
@@ -58,12 +60,16 @@ GENERIC_TEXTS = {
     "вот ссылка", "ссылка на трек",
     "список", "список песен", "треки", "песни", "заявки", "плейлист",
     "аудиофайл", "аудио файл", "audio file",
+    "привет", "здравствуйте", "здравствуй", "хай", "ку", "спасибо",
+    "спасибо!", "спс", "ок", "окей", "тест", "проверка",
 }
 
 MAX_TITLE_LENGTH = 200
 MAX_RESPONSE_BYTES = 512 * 1024
 # Страница Яндекс.Музыки большая, а og:title в ней может быть глубоко в <head>.
 YANDEX_PAGE_LIMIT = 1024 * 1024
+MAX_REDIRECTS = 2
+REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 CACHE_LIMIT = 512
 
 USER_AGENT = (
@@ -162,7 +168,12 @@ def meaningful_text(value: str) -> str:
     """Текст заявки без ссылки, если в нём есть что-то кроме «вот трек»."""
     rest = URL_RE.sub(" ", value or "")
     rest = re.sub(r"\s+", " ", rest).strip(" -–—|")
-    if len(rest) >= 2 and rest.lower() not in GENERIC_TEXTS:
+    key = rest.lower().strip(" .,!?:;…")
+    if (
+        len(rest) >= 2
+        and re.search(r"\w", rest)
+        and key not in GENERIC_TEXTS
+    ):
         return rest
     return ""
 
@@ -214,20 +225,9 @@ def clean_file_name(name: str) -> str:
     return stem[:MAX_TITLE_LENGTH].strip()
 
 
-def _is_safe_url(url: str) -> bool:
-    """Не ходим по localhost и приватным адресам (SSRF)."""
-    parsed = urlparse(url)
-    if parsed.scheme not in {"http", "https"}:
-        return False
-    host = (parsed.hostname or "").lower().strip(".")
-    if not host:
-        return False
-    if host in {"localhost", "localhost.localdomain"} or host.endswith(".local"):
-        return False
-    try:
-        address = ipaddress.ip_address(host)
-    except ValueError:
-        return "." in host
+def _is_public_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        return _is_public_ip(address.ipv4_mapped)
     return not (
         address.is_private
         or address.is_loopback
@@ -236,6 +236,57 @@ def _is_safe_url(url: str) -> bool:
         or address.is_multicast
         or address.is_unspecified
     )
+
+
+async def _resolve_host(host: str, port: int) -> list[str]:
+    loop = asyncio.get_running_loop()
+    infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    return [str(info[4][0]) for info in infos]
+
+
+async def _is_safe_url(url: str) -> bool:
+    """Не ходим по localhost и приватным адресам (SSRF)."""
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    if parsed.scheme not in {"http", "https"}:
+        return False
+    host = (parsed.hostname or "").lower().strip(".")
+    if not host:
+        return False
+    if (
+        host in {"localhost", "localhost.localdomain"}
+        or host.endswith(".local")
+        or host.endswith(".localhost")
+    ):
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port is None:
+        port = 443 if parsed.scheme == "https" else 80
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        try:
+            resolved = await asyncio.wait_for(
+                _resolve_host(host, port), timeout=RESOLVE_TIMEOUT
+            )
+        except (asyncio.TimeoutError, OSError, UnicodeError):
+            return False
+        if not resolved:
+            return False
+        for value in resolved:
+            try:
+                address = ipaddress.ip_address(value)
+            except ValueError:
+                return False
+            if not _is_public_ip(address):
+                return False
+        return True
+    return _is_public_ip(address)
 
 
 def _meta_charset(raw: bytes) -> str | None:
@@ -289,24 +340,60 @@ async def _read_body(response: aiohttp.ClientResponse, limit: int) -> bytes:
     return b"".join(chunks)
 
 
+async def _fetch(
+    session: aiohttp.ClientSession,
+    url: str,
+    params: dict | None = None,
+    *,
+    timeout: float | None = None,
+    limit: int = MAX_RESPONSE_BYTES,
+    guard: bool = True,
+) -> tuple[bytes, str | None] | None:
+    for _ in range(MAX_REDIRECTS + 1):
+        try:
+            parsed = urlparse(url)
+        except ValueError:
+            return None
+        if parsed.scheme not in {"http", "https"}:
+            return None
+        if guard and not await _is_safe_url(url):
+            return None
+        options: dict = {"params": params, "allow_redirects": False}
+        if timeout is not None:
+            options["timeout"] = aiohttp.ClientTimeout(total=timeout)
+        async with session.get(url, **options) as response:
+            if response.status in REDIRECT_STATUSES:
+                location = response.headers.get("Location")
+                if not location:
+                    return None
+                url = urljoin(url, location)
+                params = None
+                continue
+            if response.status != 200:
+                return None
+            raw = await _read_body(response, limit)
+            return raw, response.charset
+    return None
+
+
 async def _get_json(
     session: aiohttp.ClientSession,
     url: str,
     params: dict | None = None,
     timeout: float | None = None,
+    *,
+    guard: bool = True,
 ):
-    options: dict = {"params": params}
-    if timeout is not None:
-        # Холодный старт облачной функции дольше обычного сайта.
-        options["timeout"] = aiohttp.ClientTimeout(total=timeout)
-    async with session.get(url, **options) as response:
-        if response.status != 200:
-            return None
-        raw = await _read_body(response, MAX_RESPONSE_BYTES)
-        try:
-            return json.loads(raw.decode("utf-8", "replace"))
-        except ValueError:
-            return None
+    fetched = await _fetch(
+        session, url, params, timeout=timeout, guard=guard
+    )
+    if fetched is None:
+        return None
+    raw, _ = fetched
+    try:
+        return json.loads(raw.decode("utf-8", "replace"))
+    except ValueError:
+        return None
 
 
 async def _get_text(
@@ -314,12 +401,14 @@ async def _get_text(
     url: str,
     params: dict | None = None,
     limit: int = MAX_RESPONSE_BYTES,
+    *,
+    guard: bool = True,
 ) -> str | None:
-    async with session.get(url, params=params) as response:
-        if response.status != 200:
-            return None
-        raw = await _read_body(response, limit)
-        return _decode(raw, response.charset)
+    fetched = await _fetch(session, url, params, limit=limit, guard=guard)
+    if fetched is None:
+        return None
+    raw, charset = fetched
+    return _decode(raw, charset)
 
 
 def _meta_title(page: str) -> str | None:
@@ -369,24 +458,6 @@ def _meta_content(page: str, *names: str) -> str | None:
         if name.lower() in found:
             return found[name.lower()]
     return None
-
-
-def _translate_url(url: str) -> str:
-    """Прокси Google Translate: страница Яндекса доступна и с зарубежного IP."""
-    parsed = urlparse(url)
-    if not parsed.netloc:
-        return url
-    host = parsed.netloc.replace(".", "-") + ".translate.goog"
-    path = parsed.path or "/"
-    return f"https://{host}{path}?_x_tr_sl=ru&_x_tr_tl=en&_x_tr_hl=en"
-
-
-def _yandex_page_urls(url: str) -> list[str]:
-    # Прокси Translate идёт первым: страница Яндекса с зарубежного IP часто
-    # отдаёт заглушку, а через translate.goog видны нормальные OG-теги.
-    international = re.sub(r"//music\.yandex\.[a-z.]+", "//music.yandex.com", url)
-    candidates = [_translate_url(url), url, international]
-    return list(dict.fromkeys(candidates))
 
 
 def _is_junk_title(title: str) -> bool:
@@ -577,6 +648,7 @@ async def _yandex_proxy(
             YANDEX_PROXY_URL,
             params,
             timeout=max(RESOLVE_TIMEOUT, 8.0),
+            guard=False,
         )
     except (aiohttp.ClientError, TimeoutError) as error:
         # Прокси недоступен — пробуем API и страницу, а не роняем разбор.
@@ -628,7 +700,9 @@ async def _yandex(
         if title:
             return title
 
-    for page_url in _yandex_page_urls(url):
+    international = re.sub(r"//music\.yandex\.[a-z.]+", "//music.yandex.com", url)
+    candidates = list(dict.fromkeys([url, international]))
+    for page_url in candidates:
         page = await _get_text(session, page_url, limit=YANDEX_PAGE_LIMIT)
         if not page or "showcaptcha" in page:
             continue
@@ -702,7 +776,7 @@ async def resolve_title(url: str) -> tuple[str, str] | None:
             return stored
 
     result: tuple[str, str] | None = None
-    if _is_safe_url(value):
+    if await _is_safe_url(value):
         try:
             async with _session() as session:
                 result = await _resolve(session, value)

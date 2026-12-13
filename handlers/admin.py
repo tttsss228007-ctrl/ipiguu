@@ -414,6 +414,13 @@ def _who(row) -> str:
     return name or "—"
 
 
+def _csv_cell(value: str | None) -> str:
+    text = str(value or "")
+    if text.startswith(("=", "+", "-", "@", "\t", "\r", "\n")):
+        return "'" + text
+    return text
+
+
 def _build_csv(rows: list) -> bytes:
     """CSV: ссылка, текст, класс и кто. Сначала самые частые заявки."""
     sizes = _group_sizes(rows)
@@ -429,10 +436,10 @@ def _build_csv(rows: list) -> bytes:
     for row in ordered:
         writer.writerow(
             [
-                row["url"] or "",
-                row_text(row),
-                row["class"] or "",
-                _who(row),
+                _csv_cell(row["url"]),
+                _csv_cell(row_text(row)),
+                _csv_cell(row["class"]),
+                _csv_cell(_who(row)),
             ]
         )
 
@@ -488,6 +495,7 @@ async def _run_enrich(bot: Bot, force: bool) -> None:
                     done += 1
                 else:
                     failed += 1
+                    await db.mark_enrich_failed(row["id"])
                 await asyncio.sleep(0.5)
     except Exception:
         logger.exception("Разбор названий по ссылкам сорвался")

@@ -42,10 +42,19 @@ async def main() -> None:
 
     try:
         # На случай, если у бота был включён webhook — polling с ним не работает.
-        await bot.delete_webhook(drop_pending_updates=True)
+        await bot.delete_webhook(drop_pending_updates=False)
         logger.info("Бот запущен. Событие: %s", EVENT_NAME)
-        await admin.enrich_on_startup(bot)
-        await dispatcher.start_polling(bot)
+        enrich_task = asyncio.create_task(admin.enrich_on_startup(bot))
+        try:
+            await dispatcher.start_polling(bot)
+        finally:
+            enrich_task.cancel()
+            try:
+                await enrich_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.exception("Фоновый разбор ссылок при старте сорвался")
     finally:
         await bot.session.close()
 
